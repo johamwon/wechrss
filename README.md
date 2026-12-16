@@ -29,13 +29,6 @@
   </a>
 </p>
 
-## 📬 联系作者
-
-对 WechRss 有建议、问题或定制需求，欢迎扫码添加作者微信：
-
-<p align="center"><img src="./static/qrcode.png" width="200" height="200" alt="作者微信二维码 · 扫码联系"></p>
-
-> 💡 不想本地部署？可在 [ModelScope 创空间](https://www.modelscope.cn/studios/johamwon/wechrss) 在线体验。演示实例为共享环境，数据不定期清理，请勿存放重要数据。
 
 ![WechRss 订阅管理界面](./docs/assets/dashboard.png)
 
