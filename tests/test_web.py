@@ -147,7 +147,7 @@ def test_source_page_displays_full_article_url(tmp_path: Path):
     text = data.decode("utf-8")
     assert meta["status"].startswith("200")
     assert "https://mp.weixin.qq.com/s/visible-token" in text
-    assert "补全缺失原文链接" in text
+    assert "补全缺失原文链接" not in text
 
 
 def test_article_resolve_url_post_route(tmp_path: Path, monkeypatch):
@@ -264,3 +264,30 @@ def test_dotenv_is_loaded_on_import(tmp_path: Path, monkeypatch):
     from dotenv import load_dotenv
     load_dotenv(env_file)
     assert os.getenv("WERSS_TEST_DOTENV_VAR") == "loaded_from_dotenv"
+
+
+def test_pages_show_derived_link_without_storing_it(tmp_path):
+    from wechat_mp_fetcher import Article, save_article
+
+    db = AppDB(tmp_path / "app.db")
+    source = db.add_source(source_value="MP_WXS_1", name="Feed")
+    creds = CredentialStore(tmp_path / "credentials.json")
+    service = SyncService(db, creds)
+    app = web_app.WebApp(db, creds, service, Scheduler(db, service))
+    review_id = "MP_WXS_1_Ab3~dE-gH1~jKlMn0pQrS~"
+    link = b"https://mp.weixin.qq.com/s/Ab3_dE-gH1_jKlMn0pQrS_"
+
+    def save(article):
+        with db.connect() as conn:
+            save_article(conn, article)
+            conn.commit()
+
+    save(Article(review_id, "MP_WXS_1", "missing"))
+    detail = f"/sources/{source.id}"
+    for path in (detail, f"/articles/{review_id}"):
+        page = call_wsgi(app, path)[1]
+        assert link in page and "补全".encode() not in page
+    assert db.article_by_review(review_id).url == ""
+
+    save(Article("odd", "MP_WXS_1", "odd"))  # 无法推导时仍提供补全入口
+    assert "补全缺失原文链接".encode() in call_wsgi(app, detail)[1]

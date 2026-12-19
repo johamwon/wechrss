@@ -634,6 +634,10 @@ mpInfo.doc_url
 
 所以文章可以已经同步成功，但 `articles.url` 为空。
 
+此时 RSS 输出和网页会用 `article_url_from_review_id()` 从 `reviewId` 本地推导短链（去掉
+`<book_id>_` 前缀，把 `~` 还原为 `_`）。推导结果不写入数据库，因此不影响下面的补全流程；
+格式不符时链接仍留空。
+
 ### 9.2 回填协议
 
 `WeReadMobileClient.resolve_article_url(review_id)`：

@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -118,6 +119,21 @@ def synthesized_article_url(original_id: str) -> str:
 def is_synthesized_article_url(url: str, original_id: str) -> bool:
     """判断 url 是否只是从 originalId 拼出来的占位猜测，而非上游直接给出的链接。"""
     return bool(url) and url == synthesized_article_url(original_id or "")
+
+
+def article_url_from_review_id(review_id: str, book_id: str) -> str:
+    """从 ``<book_id>_<token>`` 形式的 reviewId 推导微信短链；格式不符时返回空串。
+
+    微信短链 token 是 22 位 URL-safe Base64，微信读书把其中的 ``_`` 写成 ``~``，
+    需要还原，否则微信返回「参数错误」。这里只做本地字符串转换，不发起请求。
+    """
+    prefix = f"{book_id}_"
+    if not book_id or not review_id.startswith(prefix):
+        return ""
+    token = review_id[len(prefix):]
+    if not re.fullmatch(r"[A-Za-z0-9_~-]{22}", token):
+        return ""
+    return f"{MP_BASE}/s/{token.replace('~', '_')}"
 
 
 def article_url_from_mpinfo(mp_info: dict[str, Any], review: dict[str, Any]) -> str:
@@ -503,7 +519,10 @@ def render_rss(articles: Iterable[Article], *, feed_title: str, feed_link: str =
     for article in articles:
         item = ET.SubElement(channel, "item")
         ET.SubElement(item, "title").text = article.title
-        ET.SubElement(item, "link").text = article.url
+        # 仅在输出时兜底，不写回数据库：补全队列仍能取得上游的 doc_url。
+        ET.SubElement(item, "link").text = article.url or article_url_from_review_id(
+            article.review_id, article.book_id
+        )
         ET.SubElement(item, "guid", {"isPermaLink": "false"}).text = article.review_id
         if article.publish_at:
             ET.SubElement(item, "pubDate").text = format_datetime(datetime.fromtimestamp(article.publish_at, tz=timezone.utc))
