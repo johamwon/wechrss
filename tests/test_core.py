@@ -1,9 +1,16 @@
+import xml.etree.ElementTree as ET
+
+import pytest
+
+from service import AppDB
 from wechat_mp_fetcher import (
     Article,
+    article_url_from_review_id,
     book_id_from_article_url,
     decode_biz,
     parse_articles_payload,
     render_rss,
+    save_article,
 )
 
 
@@ -47,6 +54,53 @@ def test_render_rss():
     text = data.decode("utf-8")
     assert "<title>Feed</title>" in text
     assert "<guid isPermaLink=\"false\">r1</guid>" in text
+
+
+TOKEN = "Ab3~dE-gH1~jKlMn0pQrS~"
+LINK = "https://mp.weixin.qq.com/s/Ab3_dE-gH1_jKlMn0pQrS_"
+
+
+@pytest.mark.parametrize(
+    ("review_id", "book_id", "expected"),
+    [
+        (f"MP_WXS_1_{TOKEN}", "MP_WXS_1", LINK),
+        ("MP_WXS_1_" + "a" * 22, "MP_WXS_1", "https://mp.weixin.qq.com/s/" + "a" * 22),
+        ("MP_WXS_1_" + "a" * 21, "MP_WXS_1", ""),
+        ("MP_WXS_1_" + "a" * 23, "MP_WXS_1", ""),
+        ("MP_WXS_1_" + "a" * 21 + "/", "MP_WXS_1", ""),
+        ("MP_WXS_1_" + "a" * 22 + "\n", "MP_WXS_1", ""),
+        (f"MP_WXS_12_{TOKEN}", "MP_WXS_1", ""),
+        (f"MP_WXS_1_{TOKEN}", "", ""),
+        (TOKEN, "MP_WXS_1", ""),
+        ("r1", "MP_WXS_1", ""),
+        ("", "MP_WXS_1", ""),
+    ],
+)
+def test_article_url_from_review_id(review_id, book_id, expected):
+    assert article_url_from_review_id(review_id, book_id) == expected
+
+
+def test_render_rss_derives_missing_link_but_prefers_stored_url():
+    stored = "https://mp.weixin.qq.com/s?__biz=x&mid=1&idx=1&sn=y"
+    data = render_rss([
+        Article(f"MP_WXS_1_{TOKEN}", "MP_WXS_1", "missing"),
+        Article(f"MP_WXS_1_{TOKEN}", "MP_WXS_1", "stored", url=stored),
+        Article("r1", "MP_WXS_1", "unknown"),
+    ], feed_title="Feed")
+    items = ET.fromstring(data).findall(".//item")
+    assert [item.findtext("link") for item in items] == [LINK, stored, ""]
+    assert items[0].findtext("guid") == f"MP_WXS_1_{TOKEN}"
+
+
+def test_render_rss_fallback_keeps_article_in_backfill_queue(tmp_path):
+    db = AppDB(tmp_path / "app.db")
+    source = db.add_source(source_value="MP_WXS_1", name="Feed")
+    with db.connect() as conn:
+        save_article(conn, Article(f"MP_WXS_1_{TOKEN}", "MP_WXS_1", "missing"))
+        conn.commit()
+    assert LINK in render_rss(db.get_articles("MP_WXS_1"), feed_title="Feed").decode()
+    assert [a.url for a in db.missing_url_articles("MP_WXS_1")] == [""]
+    assert [s.id for s in db.sources_with_missing_urls()] == [source.id]
 
 
 def test_new_style_short_url_html_window_biz():
