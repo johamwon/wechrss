@@ -12,6 +12,7 @@ import re
 import secrets
 import sys
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
@@ -25,7 +26,7 @@ from experience import diagnose_feed, normalize_public_url, source_health
 from library import Library
 from service import AppDB, CredentialStore, Scheduler, SyncService
 from weread_auth import LoginManager, WeReadAuthClient
-from wechat_mp_fetcher import FetcherError, render_rss
+from wechat_mp_fetcher import Article, FetcherError, article_url_from_review_id, render_rss
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -109,6 +110,12 @@ class QuietHandler(WSGIRequestHandler):
             safe_args = tuple(re.sub(r"([?&]token=)[^&\s\"]+", r"\1[redacted]", arg)
                               if isinstance(arg, str) else arg for arg in args)
             super().log_message(format, *safe_args)
+
+
+def with_article_url(article: Article) -> Article:
+    """页面展示用：缺少原文链接时使用本地推导的短链，不写回数据库。"""
+    return article if article.url else replace(
+        article, url=article_url_from_review_id(article.review_id, article.book_id))
 
 
 class WebApp:
@@ -470,7 +477,7 @@ class WebApp:
                     return self._render(start_response, "error.html", status="404 Not Found", error="没有找到这个公众号订阅，它可能已经被删除。")
                 articles = self.db.get_articles(source.book_id, limit=source.rss_limit)
                 return self._render(
-                    start_response, "source_detail.html", articles=articles,
+                    start_response, "source_detail.html", articles=[with_article_url(a) for a in articles],
                     runs=self.db.recent_runs(source_id, 20), message=query.get("message", ""), error=query.get("error", ""),
                     **self._feed_context(source, environ, query.get("reader", "local")),
                     filter_rules=self.db.get_filter_rules(source_id),
@@ -487,7 +494,7 @@ class WebApp:
                 if self._accepts_json(environ):
                     return self._json(start_response, [{"title": a.title, "review_id": a.review_id} for a in articles])
                 return self._render(
-                    start_response, "search.html", query=q, articles=articles,
+                    start_response, "search.html", query=q, articles=[with_article_url(a) for a in articles],
                     book_id=book_id_filter or "",
                 )
 
@@ -567,7 +574,7 @@ class WebApp:
                 article = self.db.article_by_review(m.group(1))
                 if not article:
                     return self._render(start_response, "error.html", status="404 Not Found", error="没有找到这篇文章，它可能已经被删除。")
-                return self._render(start_response, "article.html", article=article, message=query.get("message", ""), error=query.get("error", ""))
+                return self._render(start_response, "article.html", article=with_article_url(article), message=query.get("message", ""), error=query.get("error", ""))
 
             m = re.fullmatch(r"/articles/([^/]+)/resolve-url", path)
             if m and method == "POST":

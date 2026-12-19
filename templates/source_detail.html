@@ -38,10 +38,12 @@
 <section class="card">
   <div class="card-header article-header">
     <div><h2>文章</h2><p>最近收录的 {{ articles|length }} 篇内容</p></div>
+    {% if articles|rejectattr('url')|list %}
     <form data-resolve-url="batch" method="post" action="/sources/{{ source.id }}/resolve-urls" data-loading-form data-loading-label="补全中…">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <button class="button small" type="submit">补全缺失原文链接（最多 5 篇）</button>
     </form>
+    {% endif %}
   </div>
   {% if articles %}
   <div class="article-list">
