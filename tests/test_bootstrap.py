@@ -15,5 +15,5 @@ def test_dependency_fingerprint_changes_with_input(tmp_path: Path):
 
 def test_bootstrap_defaults_and_venv_path(tmp_path: Path):
     args = build_parser().parse_args([])
-    assert (args.host, args.port, args.no_open) == ("127.0.0.1", 8080, False)
+    assert (args.host, args.port, args.no_open) == ("127.0.0.1", None, False)
     assert venv_python(tmp_path).name in {"python", "python.exe"}

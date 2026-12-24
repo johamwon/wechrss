@@ -36,7 +36,7 @@ class TestSourcesWithMissingUrls:
     def test_excludes_sources_with_all_urls_filled(self, tmp_path):
         db, source = _setup_source_with_missing_urls(tmp_path)
         for i in range(3):
-            db.set_article_url(f"r-bf-{i}", f"https://example.com/{i}")
+            db.set_article_url(f"r-bf-{i}", f"https://mp.weixin.qq.com/s/{i}")
         sources = db.sources_with_missing_urls()
         assert len(sources) == 0
 
@@ -52,7 +52,7 @@ class TestSourcesWithMissingUrls:
         s2 = db.add_source(source_value="MP_WXS_222", name="无缺失", fetch_content=False)
         with db.connect() as conn:
             save_article(conn, Article("r-mix1", s1.book_id, "缺链接", publish_at=1700000000))
-            save_article(conn, Article("r-mix2", s2.book_id, "有链接", url="https://example.com", publish_at=1700000000))
+            save_article(conn, Article("r-mix2", s2.book_id, "有链接", url="https://mp.weixin.qq.com/s/filled", publish_at=1700000000))
             conn.commit()
         sources = db.sources_with_missing_urls()
         assert len(sources) == 1

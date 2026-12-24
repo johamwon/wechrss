@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 
 from experience import diagnose_feed, normalize_public_url, source_health
 from library import Library
-from service import AppDB, CredentialStore, Scheduler, SyncService
+from service import AppDB, CredentialStore, Scheduler, SyncService, _PartialBackfillError
 from weread_auth import LoginManager, WeReadAuthClient
 from wechat_mp_fetcher import FetcherError, render_rss
 
@@ -184,7 +184,7 @@ class WebApp:
         sources = self.db.list_sources()
         items = []
         for source in sources:
-            health = source_health(source, configured=configured, scheduler_enabled=self.scheduler.enabled,
+            health = source_health(source, configured=configured, scheduler_enabled=self.scheduler.sync_enabled,
                                    account_issue=issue, queued=self.service.is_queued(source.id))
             items.append({"id": source.id, "name": source.name or source.book_id,
                           "status": source.last_status, "last_success_at": source.last_success_at,
@@ -192,8 +192,8 @@ class WebApp:
                           "health": health})
         alerts = []
         if configured and issue in {"auth_expired", "risk_control"}:
-            text = ("登录已过期，请重新扫码；自动同步已暂停。" if issue == "auth_expired" else
-                    "平台要求人工验证，自动同步已暂停。请在官方应用完成验证，等待后手动检查。")
+            text = ("登录已过期，请重新扫码；后台同步和补全已暂停。" if issue == "auth_expired" else
+                    "平台要求人工验证，后台同步和补全已暂停。请在官方应用完成验证，等待后手动检查。")
             alerts.append({"key": issue, "title": "账号连接需要处理", "message": text,
                            "href": "/settings?next=onboarding#login", "action": "处理账号连接"})
         for item in items:
@@ -205,7 +205,7 @@ class WebApp:
         connection_label = ("等待账号连接" if not configured else
                             "需要人工验证" if issue == "risk_control" else
                             "需要重新扫码" if issue == "auth_expired" else
-                            "已暂停" if not self.scheduler.enabled else "已开启")
+                            "已暂停" if not self.scheduler.sync_enabled else "已开启")
         return {"configured": configured, "account_issue": issue, "sync_label": connection_label,
                 "sources": items, "alerts": alerts[:8],
                 "onboarding_complete": any(source.feed_verified_at for source in sources)}
@@ -233,7 +233,7 @@ class WebApp:
                                            password_required=bool(self.admin_password),
                                            token_available=bool(source.feed_token)),
                 "health": source_health(source, configured=self.credentials.status()["configured"],
-                                        scheduler_enabled=self.scheduler.enabled,
+                                        scheduler_enabled=self.scheduler.sync_enabled,
                                         account_issue=self.service.account_issue(), queued=self.service.is_queued(source.id))}
 
     def _safe_return_path(self, environ) -> str:
@@ -265,7 +265,7 @@ class WebApp:
         ctx.setdefault("credential_status", self.credentials.status())
         ctx.setdefault("experience", self._experience())
         ctx.setdefault("source_health_by_id", {item["id"]: item["health"] for item in ctx["experience"]["sources"]})
-        ctx.setdefault("scheduler_enabled", self.scheduler.enabled)
+        ctx.setdefault("scheduler_enabled", self.scheduler.sync_enabled)
         ctx.setdefault("active_page", {
             "dashboard.html": "dashboard",
             "source_form.html": "add",
@@ -418,7 +418,7 @@ class WebApp:
                 return [payload] if method == "GET" else []
 
             if path == "/inbox" and method in {"GET", "POST"}:
-                fields = {"url": query.get("url", ""), "title": query.get("title", ""), "tags": "", "note": ""}
+                fields = {"url": query.get("url", ""), "title": query.get("title", ""), "tags": "", "note": "", "review_id": query.get("review_id", "")}
                 error = ""
                 if method == "POST":
                     form = self._form(environ)
@@ -471,6 +471,7 @@ class WebApp:
                 articles = self.db.get_articles(source.book_id, limit=source.rss_limit)
                 return self._render(
                     start_response, "source_detail.html", articles=articles,
+                    has_missing_urls=bool(self.db.missing_url_articles(source.book_id, limit=1)),
                     runs=self.db.recent_runs(source_id, 20), message=query.get("message", ""), error=query.get("error", ""),
                     **self._feed_context(source, environ, query.get("reader", "local")),
                     filter_rules=self.db.get_filter_rules(source_id),
@@ -505,7 +506,7 @@ class WebApp:
             if m and method == "POST":
                 form = self._form(environ); self._require_csrf(form)
                 source_id = int(m.group(1))
-                self.service.queue_sync(source_id)
+                self.service.queue_sync(source_id, manual=True)
                 target = "/onboarding" if form.get("next") == "onboarding" else f"/sources/{source_id}"
                 return self._redirect(start_response, target)
 
@@ -532,10 +533,17 @@ class WebApp:
             if m and method == "POST":
                 form = self._form(environ); self._require_csrf(form)
                 source_id = int(m.group(1))
-                resolved, failed = self.service.backfill_source_urls(source_id, limit=5)
+                interrupted = False
+                try:
+                    resolved, failed = self.service.backfill_source_urls(source_id, limit=5)
+                except _PartialBackfillError as exc:
+                    resolved, failed, interrupted = exc.resolved, exc.failed, True
                 if self._accepts_json(environ):
-                    return self._json(start_response, {"success": True, "resolved": resolved, "failed": failed})
+                    return self._json(start_response, {"success": True, "resolved": resolved, "failed": failed,
+                                                       "interrupted": interrupted})
                 msg = f"原文链接补全：成功 {resolved}，失败 {failed}；每次最多处理 5 篇"
+                if interrupted:
+                    msg += "；已暂停，请按账号状态提示处理"
                 return self._redirect(start_response, f"/sources/{source_id}?message={quote(msg)}")
 
             m = re.fullmatch(r"/sources/(\d+)/toggle", path)
@@ -612,6 +620,8 @@ class WebApp:
                     login_return="/onboarding" if query.get("next") == "onboarding" else "/settings?message=" + quote("扫码登录成功"),
                     next_onboarding=query.get("next") == "onboarding",
                     public_base_url=self.db.get_setting("public_base_url") or self.public_base_url,
+                    scheduler_master_enabled=self.scheduler.enabled,
+                    auto_sync_enabled=self.scheduler.auto_sync_enabled,
                     backfill_enabled=self.scheduler.backfill_enabled,
                     backfill_interval=self.scheduler.backfill_interval,
                     backfill_last_result=backfill_last_result,
@@ -657,7 +667,24 @@ class WebApp:
                 form = self._form(environ); self._require_csrf(form)
                 self.scheduler.enabled = form.get("enabled") == "1"
                 self.db.set_setting("scheduler_enabled", "1" if self.scheduler.enabled else "0")
-                return self._redirect(start_response, "/settings?message=" + quote("调度器状态已更新"))
+                return self._redirect(start_response, "/settings?message=" + quote("后台总开关已更新") + "#scheduler")
+
+            if path == "/settings/auto-sync" and method == "POST":
+                form = self._form(environ); self._require_csrf(form)
+                self.scheduler.set_auto_sync_enabled(form.get("enabled") == "1")
+                return self._redirect(start_response, "/settings?message=" + quote("自动同步开关已更新") + "#scheduler")
+
+            if path == "/settings/backfill/run" and method == "POST":
+                form = self._form(environ); self._require_csrf(form)
+                try:
+                    result = self.scheduler.run_backfill_now()
+                except FetcherError as exc:
+                    return self._redirect(start_response, "/settings?error=" + quote(str(exc)) + "#backfill")
+                status = result["status"]
+                labels = {"ok": "补全完成", "partial": "补全部分失败", "empty": "无需补全",
+                          "interrupted": "补全因账号连接问题暂停", "error": "补全失败"}
+                message = f"{labels.get(status, status)}：{result.get('resolved', 0)} 篇成功，{result.get('failed', 0)} 篇失败"
+                return self._redirect(start_response, "/settings?message=" + quote(message) + "#backfill")
 
             if path == "/settings/backfill" and method == "POST":
                 form = self._form(environ); self._require_csrf(form)
@@ -792,6 +819,8 @@ class WebApp:
 
             return self._render(start_response, "error.html", status="404 Not Found", error="这个页面不存在，或地址已经发生变化。")
         except (FetcherError, ValueError) as exc:
+            if method == "POST" and self._accepts_json(environ) and path.endswith(("/resolve-url", "/resolve-urls")):
+                return self._json(start_response, {"success": False, "message": str(exc)}, "400 Bad Request")
             if method == "POST":
                 target = self._safe_return_path(environ)
                 sep = "&" if "?" in target else "?"

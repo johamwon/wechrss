@@ -6,15 +6,17 @@ import base64
 import io
 import json
 import os
+import re
 import sqlite3
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 import xml.etree.ElementTree as ET
 
 import requests
@@ -63,6 +65,22 @@ class Article:
     content_html: str = ""
     author: str = ""
     raw: dict[str, Any] | None = None
+    url_source: str = "unknown"
+
+    @property
+    def confirmed_url(self) -> bool:
+        return self.url_source in {"upstream", "backfilled"} and valid_article_url(self.url)
+
+    @property
+    def effective_url(self) -> str:
+        # Unknown historical links are retained, but never presented as confirmed.
+        if valid_article_url(self.url) and self.url_source != "derived":
+            return self.url
+        return article_url_from_review_id(self.review_id, self.book_id)
+
+    @property
+    def needs_url_repair(self) -> bool:
+        return not self.confirmed_url
 
 
 def _pad_b64(value: str) -> str:
@@ -120,20 +138,55 @@ def is_synthesized_article_url(url: str, original_id: str) -> bool:
     return bool(url) and url == synthesized_article_url(original_id or "")
 
 
-def article_url_from_mpinfo(mp_info: dict[str, Any], review: dict[str, Any]) -> str:
-    for candidate in (mp_info.get("doc_url"), mp_info.get("docUrl"), mp_info.get("url"), review.get("url")):
-        if isinstance(candidate, str) and candidate.startswith(("http://", "https://")):
-            return candidate
-    original = str(mp_info.get("originalId") or "").strip()
-    if not original:
+def valid_article_url(value: str) -> bool:
+    if not isinstance(value, str) or not value or re.search(r"[\s\\\x00-\x1f]", value):
+        return False
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"} or parsed.netloc.lower() != "mp.weixin.qq.com":
+        return False
+    if re.fullmatch(r"/s/[A-Za-z0-9_-]+/?", parsed.path):
+        return True
+    if parsed.path != "/s":
+        return False
+    params = parse_qs(parsed.query)
+    return (all(len(params.get(k, [])) == 1 for k in ("__biz", "mid", "idx"))
+            and bool(re.fullmatch(r"[A-Za-z0-9+/=_-]+", params["__biz"][0]))
+            and params["mid"][0].isdigit() and params["idx"][0].isdigit())
+
+
+def article_url_from_review_id(review_id: str, book_id: str) -> str:
+    """Local, unverified fallback from community PR #27 (cczhong11). Never stored."""
+    prefix = f"{book_id}_"
+    if not re.fullmatch(r"MP_WXS_[0-9]+", book_id) or not review_id.startswith(prefix):
         return ""
-    if original.startswith(("http://", "https://")):
-        return original
+    token = review_id[len(prefix):]
+    if not re.fullmatch(r"[A-Za-z0-9_~-]{22}", token):
+        return ""
+    return f"{MP_BASE}/s/{token.replace('~', '_')}"
+
+
+def article_url_and_source(mp_info: dict[str, Any], review: dict[str, Any]) -> tuple[str, str]:
+    for candidate in (mp_info.get("doc_url"), mp_info.get("docUrl"), mp_info.get("url"), review.get("url")):
+        if valid_article_url(candidate):
+            return candidate, "upstream"
+    original = str(mp_info.get("originalId") or "").strip()
+    if valid_article_url(original):
+        return original, "upstream"
     if original.startswith("/s"):
-        return MP_BASE + original
-    if "__biz=" in original or original.startswith("?"):
-        return f"{MP_BASE}/s?{original.lstrip('?')}"
-    return synthesized_article_url(original)
+        original = MP_BASE + original
+    elif original.startswith(("__biz=", "?")):
+        original = f"{MP_BASE}/s?{original.lstrip('?')}"
+    if valid_article_url(original):
+        return original, "upstream"
+    # A bare originalId is not proof of an article URL.
+    return "", "derived" if original else "missing"
+
+
+def article_url_from_mpinfo(mp_info: dict[str, Any], review: dict[str, Any]) -> str:
+    return article_url_and_source(mp_info, review)[0]
 
 
 def _to_int(value: Any, default: int = 0) -> int:
@@ -169,13 +222,17 @@ def _article_from_entry(entry: dict[str, Any], book_id: str, *, group_time: int 
     if not review_id or not title:
         return None
     publish_at = _to_int(mp_info.get("time") or review.get("createTime") or group_time, 0)
+    url, source = article_url_and_source(mp_info, review)
+    if not url and article_url_from_review_id(review_id, book_id):
+        source = "derived"
     return Article(
         review_id=review_id,
         book_id=book_id,
         title=title,
         summary=str(mp_info.get("content") or review.get("content") or ""),
         cover_url=str(mp_info.get("pic_url") or mp_info.get("picUrl") or ""),
-        url=article_url_from_mpinfo(mp_info, review),
+        url=url,
+        url_source=source,
         publish_at=publish_at,
         original_id=str(mp_info.get("originalId") or ""),
         read_num=_to_int(mp_info.get("readNum"), 0),
@@ -225,19 +282,20 @@ def parse_articles_payload(payload: dict[str, Any], book_id: str) -> list[Articl
 
 
 class RateLimiter:
+    """Space request starts even when clients are recreated or used by threads."""
+
     def __init__(self, min_interval: float) -> None:
         self.min_interval = max(float(min_interval), 0.0)
-        self.last = 0.0
+        self.last: float | None = None
+        self._lock = threading.Lock()
 
     def wait(self) -> None:
-        if not self.last:
+        with self._lock:
+            if self.last is not None:
+                remaining = self.min_interval - (time.monotonic() - self.last)
+                if remaining > 0:
+                    time.sleep(remaining)
             self.last = time.monotonic()
-            return
-        elapsed = time.monotonic() - self.last
-        remaining = self.min_interval - elapsed
-        if remaining > 0:
-            time.sleep(remaining)
-        self.last = time.monotonic()
 
 
 class WeReadMobileClient:
@@ -249,6 +307,7 @@ class WeReadMobileClient:
         timeout: float = 20.0,
         min_interval: float = 2.0,
         version_headers: dict[str, str] | None = None,
+        limiter: RateLimiter | None = None,
     ) -> None:
         if not access_token:
             raise FetcherError("缺少 accessToken")
@@ -256,7 +315,7 @@ class WeReadMobileClient:
             raise FetcherError("VID 必须是数字")
         self.session = requests.Session()
         self.timeout = timeout
-        self.limiter = RateLimiter(min_interval)
+        self.limiter = limiter if limiter is not None else RateLimiter(min_interval)
         headers = {
             "accessToken": access_token,
             "vid": str(vid),
@@ -431,7 +490,8 @@ CREATE TABLE IF NOT EXISTS articles (
     author TEXT NOT NULL DEFAULT '',
     content_html TEXT NOT NULL DEFAULT '',
     raw_json TEXT NOT NULL DEFAULT '{}',
-    fetched_at INTEGER NOT NULL
+    fetched_at INTEGER NOT NULL,
+    url_source TEXT NOT NULL DEFAULT 'unknown'
 );
 CREATE INDEX IF NOT EXISTS idx_articles_book_publish ON articles(book_id, publish_at DESC);
 """
@@ -443,6 +503,11 @@ def open_db(path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.executescript(ARTICLE_SCHEMA)
+    if "url_source" not in {row[1] for row in conn.execute("PRAGMA table_info(articles)")}:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if "url_source" not in {row[1] for row in conn.execute("PRAGMA table_info(articles)")}:
+                conn.execute("ALTER TABLE articles ADD COLUMN url_source TEXT NOT NULL DEFAULT 'unknown'")
     return conn
 
 
@@ -451,18 +516,28 @@ def article_exists(conn: sqlite3.Connection, review_id: str) -> bool:
 
 
 def save_article(conn: sqlite3.Connection, article: Article) -> None:
+    url, source = article.url, article.url_source
+    if source == "unknown":
+        if is_synthesized_article_url(url, article.original_id):
+            source = "derived"
+        else:
+            source = "upstream" if valid_article_url(url) else "missing"
+    if source not in {"upstream", "backfilled"} or not valid_article_url(url):
+        url = ""
+        source = "derived" if source == "derived" else "missing"
     conn.execute(
         """
         INSERT INTO articles(
             review_id, book_id, title, summary, cover_url, url, publish_at, original_id,
-            read_num, like_num, author, content_html, raw_json, fetched_at
-        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            read_num, like_num, author, content_html, raw_json, fetched_at, url_source
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(review_id) DO UPDATE SET
             title=excluded.title, summary=excluded.summary, cover_url=excluded.cover_url,
-            url=CASE
-                WHEN excluded.url='' THEN articles.url
-                WHEN ? AND articles.url<>'' THEN articles.url
-                ELSE excluded.url
+            url=CASE WHEN excluded.url<>'' THEN excluded.url ELSE articles.url END,
+            url_source=CASE
+                WHEN excluded.url<>'' THEN excluded.url_source
+                WHEN articles.url<>'' THEN articles.url_source
+                ELSE excluded.url_source
             END,
             publish_at=excluded.publish_at,
             original_id=CASE WHEN excluded.original_id<>'' THEN excluded.original_id ELSE articles.original_id END,
@@ -472,10 +547,10 @@ def save_article(conn: sqlite3.Connection, article: Article) -> None:
             raw_json=excluded.raw_json, fetched_at=excluded.fetched_at
         """,
         (
-            article.review_id, article.book_id, article.title, article.summary, article.cover_url, article.url,
+            article.review_id, article.book_id, article.title, article.summary, article.cover_url, url,
             article.publish_at, article.original_id, article.read_num, article.like_num, article.author,
             article.content_html, json.dumps(article.raw or {}, ensure_ascii=False), int(time.time()),
-            int(is_synthesized_article_url(article.url, article.original_id)),
+            source,
         ),
     )
 
@@ -484,12 +559,12 @@ def load_articles(conn: sqlite3.Connection, book_id: str, limit: int = 50) -> li
     rows = conn.execute(
         """
         SELECT review_id, book_id, title, summary, cover_url, url, publish_at, original_id,
-               read_num, like_num, content_html, author
+               read_num, like_num, content_html, author, url_source
         FROM articles WHERE book_id=? ORDER BY publish_at DESC LIMIT ?
         """,
         (book_id, max(1, int(limit))),
     ).fetchall()
-    return [Article(*row[:10], content_html=row[10], author=row[11]) for row in rows]
+    return [Article(*row[:10], content_html=row[10], author=row[11], url_source=row[12]) for row in rows]
 
 
 def render_rss(articles: Iterable[Article], *, feed_title: str, feed_link: str = "") -> bytes:
@@ -503,7 +578,7 @@ def render_rss(articles: Iterable[Article], *, feed_title: str, feed_link: str =
     for article in articles:
         item = ET.SubElement(channel, "item")
         ET.SubElement(item, "title").text = article.title
-        ET.SubElement(item, "link").text = article.url
+        ET.SubElement(item, "link").text = article.effective_url
         ET.SubElement(item, "guid", {"isPermaLink": "false"}).text = article.review_id
         if article.publish_at:
             ET.SubElement(item, "pubDate").text = format_datetime(datetime.fromtimestamp(article.publish_at, tz=timezone.utc))

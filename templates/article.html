@@ -8,17 +8,16 @@
     <h1>{{ article.title }}</h1>
     <div class="reader-meta"><time title="{{ fmt_ts(article.publish_at) }}">{{ fmt_ts(article.publish_at) }}</time></div>
     <div class="reader-actions">
-      {% if article.url %}
-      <a class="button primary" href="{{ article.url }}" target="_blank" rel="noreferrer">打开微信原文 <span aria-hidden="true">↗</span></a>
-      <button class="button" type="button" data-copy="{{ article.url }}"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6.5" y="6.5" width="9" height="9" rx="1.5"/><path d="M4 13.5H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1V4"/></svg>复制链接</button>
-      {% else %}
+      {% if article.effective_url %}
+      <a class="button primary" href="{{ article.effective_url }}" target="_blank" rel="noreferrer">{{ "打开微信原文" if article.confirmed_url else "尝试打开原文（未确认）" }} <span aria-hidden="true">↗</span></a>
+      <button class="button" type="button" data-copy="{{ article.effective_url }}"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6.5" y="6.5" width="9" height="9" rx="1.5"/><path d="M4 13.5H3.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1V4"/></svg>复制链接</button>
+      {% endif %}
+      {% if article.needs_url_repair %}
       <form data-resolve-url="single" method="post" action="/articles/{{ article.review_id }}/resolve-url" data-loading-form data-loading-label="补全中…"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button" type="submit">补全原文链接</button></form>
       {% endif %}
     </div>
   </header>
-  {% if article.url %}
-  <p><a class="button" href="/inbox?url={{ article.url|urlencode }}&amp;title={{ article.title|urlencode }}#bookmark">收藏这篇</a></p>
-  {% endif %}
+  <p data-bookmark-action>{% if article.confirmed_url %}<a class="button" href="/inbox?url={{ article.url|urlencode }}&amp;title={{ article.title|urlencode }}&amp;review_id={{ article.review_id|urlencode }}#bookmark">收藏这篇</a>{% else %}<span class="field-help">原文链接尚未确认，补全后即可收藏。</span>{% endif %}</p>
   <div class="reader-divider"></div>
   {% if article.content_html %}
   <div class="wechat-content">{{ article.content_html|safe }}</div>

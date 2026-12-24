@@ -147,7 +147,7 @@ def test_source_page_displays_full_article_url(tmp_path: Path):
     text = data.decode("utf-8")
     assert meta["status"].startswith("200")
     assert "https://mp.weixin.qq.com/s/visible-token" in text
-    assert "补全缺失原文链接" in text
+    assert "补全缺失原文链接" not in text
 
 
 def test_article_resolve_url_post_route(tmp_path: Path, monkeypatch):

@@ -89,9 +89,23 @@ def open_when_ready(url: str, process: subprocess.Popen[bytes]) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="一键安装并启动 WeRSS")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址，默认 127.0.0.1")
-    parser.add_argument("--port", type=int, default=8080, help="监听端口，默认 8080")
+    parser.add_argument("--port", type=int, default=None, help="监听端口，默认读取 PORT（未设置时为 8080）")
     parser.add_argument("--no-open", action="store_true", help="启动后不自动打开浏览器")
     return parser
+
+
+def resolve_port(python: Path, explicit_port: int | None) -> int:
+    # Use the installed application's dotenv parser, not a second ad-hoc parser.
+    if explicit_port is None:
+        output = subprocess.check_output(
+            [str(python), "-c",
+             "import os; from dotenv import load_dotenv; load_dotenv('.env'); print(os.getenv('PORT', '8080'))"],
+            cwd=ROOT, text=True,
+        )
+        explicit_port = int(output.strip())
+    if not 1 <= explicit_port <= 65535:
+        raise ValueError("PORT 必须在 1–65535 范围内")
+    return explicit_port
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -101,20 +115,21 @@ def main(argv: list[str] | None = None) -> int:
     print("====================================\n")
     try:
         python = ensure_runtime()
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+        port = resolve_port(python, args.port)
+    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"\n安装没有完成：{exc}", file=sys.stderr)
         print("请检查网络连接和 Python 版本后重新运行。", file=sys.stderr)
         return 1
 
     browser_host = "127.0.0.1" if args.host in {"0.0.0.0", "::"} else args.host
-    url = f"http://{browser_host}:{args.port}"
+    url = f"http://{browser_host}:{port}"
     command = [
         str(python),
         str(ROOT / "web_app.py"),
         "--host",
         args.host,
         "--port",
-        str(args.port),
+        str(port),
     ]
     print("\n正在启动 WeRSS，按 Ctrl+C 可以停止。\n", flush=True)
     process = subprocess.Popen(command, cwd=ROOT)

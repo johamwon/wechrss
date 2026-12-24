@@ -24,6 +24,7 @@ from wechat_mp_fetcher import (
     AuthExpiredError,
     FetcherError,
     RiskControlError,
+    RateLimiter,
     WeReadMobileClient,
     article_exists,
     load_articles,
@@ -31,6 +32,7 @@ from wechat_mp_fetcher import (
     open_db,
     render_rss,
     save_article,
+    valid_article_url,
 )
 
 logger = logging.getLogger("wechrss.service")
@@ -97,7 +99,8 @@ CREATE TABLE IF NOT EXISTS inbox_articles (
     url_key TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
     tags TEXT NOT NULL,
-    note TEXT NOT NULL
+    note TEXT NOT NULL,
+    review_id TEXT
 );
 """
 
@@ -290,6 +293,10 @@ class AppDB:
             }.items():
                 if name not in columns:
                     conn.execute(f"ALTER TABLE sources ADD COLUMN {name} {declaration}")
+            inbox_columns = {row[1] for row in conn.execute("PRAGMA table_info(inbox_articles)")}
+            if "review_id" not in inbox_columns:
+                conn.execute("ALTER TABLE inbox_articles ADD COLUMN review_id TEXT")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_review_id ON inbox_articles(review_id)")
             # Recover successful history without interpreting a failed attempt as success.
             conn.execute("""UPDATE sources SET last_success_at=COALESCE(
                 (SELECT MAX(finished_at) FROM sync_runs WHERE source_id=sources.id AND status='ok'),
@@ -523,17 +530,19 @@ class AppDB:
         with self.connect() as conn:
             row = conn.execute(
                 """SELECT review_id, book_id, title, summary, cover_url, url, publish_at, original_id,
-                          read_num, like_num, content_html, author
+                          read_num, like_num, content_html, author, url_source
                    FROM articles WHERE review_id=?""", (review_id,)
             ).fetchone()
         if not row:
             return None
         vals = tuple(row)
-        return Article(*vals[:10], content_html=vals[10], author=vals[11])
+        return Article(*vals[:10], content_html=vals[10], author=vals[11], url_source=vals[12])
 
     def set_article_url(self, review_id: str, url: str) -> None:
         with self.connect() as conn:
-            conn.execute("UPDATE articles SET url=?, fetched_at=? WHERE review_id=?",
+            if not valid_article_url(url):
+                raise FetcherError("微信读书未返回有效的原文链接")
+            conn.execute("UPDATE articles SET url=?, url_source='backfilled', fetched_at=? WHERE review_id=?",
                          (url.strip(), int(time.time()), review_id))
             conn.commit()
 
@@ -541,12 +550,12 @@ class AppDB:
         with self.connect() as conn:
             rows = conn.execute(
                 """SELECT review_id, book_id, title, summary, cover_url, url, publish_at, original_id,
-                          read_num, like_num, content_html, author
+                          read_num, like_num, content_html, author, url_source
                    FROM articles WHERE book_id=? AND (url='' OR url IS NULL)
                    ORDER BY publish_at DESC LIMIT ?""",
                 (book_id, max(1, min(int(limit), 20))),
             ).fetchall()
-        return [Article(*tuple(r)[:10], content_html=tuple(r)[10], author=tuple(r)[11]) for r in rows]
+        return [Article(*tuple(r)[:10], content_html=tuple(r)[10], author=tuple(r)[11], url_source=tuple(r)[12]) for r in rows]
     def sources_with_missing_urls(self) -> list[Source]:
         with self.connect() as conn:
             rows = conn.execute(
@@ -609,15 +618,15 @@ class AppDB:
         with self.connect() as conn:
             if book_id:
                 rows = conn.execute(
-                    "SELECT * FROM articles WHERE (title LIKE ? OR summary LIKE ?) AND book_id=? ORDER BY publish_at DESC LIMIT ?",
+                    "SELECT review_id, book_id, title, summary, cover_url, url, publish_at, original_id, read_num, like_num, content_html, author, url_source FROM articles WHERE (title LIKE ? OR summary LIKE ?) AND book_id=? ORDER BY publish_at DESC LIMIT ?",
                     (like, like, book_id, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM articles WHERE title LIKE ? OR summary LIKE ? ORDER BY publish_at DESC LIMIT ?",
+                    "SELECT review_id, book_id, title, summary, cover_url, url, publish_at, original_id, read_num, like_num, content_html, author, url_source FROM articles WHERE title LIKE ? OR summary LIKE ? ORDER BY publish_at DESC LIMIT ?",
                     (like, like, limit),
                 ).fetchall()
-        return [Article(*tuple(r)[:10], content_html=tuple(r)[10], author=tuple(r)[11]) for r in rows]
+        return [Article(*tuple(r)[:10], content_html=tuple(r)[10], author=tuple(r)[11], url_source=tuple(r)[12]) for r in rows]
 
     def get_filter_rules(self, source_id: int, *, conn: sqlite3.Connection | None = None) -> list[dict]:
         key = f"filter_rules_{source_id}"
@@ -689,12 +698,12 @@ class AppDB:
         return backup_path
 
 
-class _PartialBackfillError(Exception):
+class _PartialBackfillError(FetcherError):
     """Raised when backfill completes partially before hitting risk control."""
     def __init__(self, resolved: int, failed: int):
         self.resolved = resolved
         self.failed = failed
-        super().__init__(f"Backfill interrupted: {resolved} resolved, {failed} failed")
+        super().__init__(f"补全已暂停：{resolved} 篇成功，{failed} 篇失败。请处理账号连接后手动检查。")
 
 
 class SyncService:
@@ -715,7 +724,8 @@ class SyncService:
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._queue_lock = threading.Lock()
-        self._pending: list[int] = []
+        self._pending: list[tuple[int, bool]] = []
+        self._rate_limiter = RateLimiter(self.request_interval)
         self._queued: set[int] = set()
         self._worker: threading.Thread | None = None
 
@@ -737,16 +747,20 @@ class SyncService:
         with self._queue_lock:
             return bool(self._queued)
 
-    def queue_sync(self, source_id: int) -> None:
+    def queue_sync(self, source_id: int, *, manual: bool = False) -> None:
         if not self.credentials.status()["configured"]:
             raise FetcherError("请先连接微信读书账号，再开始同步")
         if not self.db.get_source(source_id):
             raise FetcherError("公众号不存在")
         with self._queue_lock:
+            issue = self.account_issue()
+            if issue and (not manual or self._queued):
+                raise FetcherError("账号需要处理；请先在官方应用完成验证或重新登录，再手动检查一次")
             if source_id in self._queued:
                 return
             self._queued.add(source_id)
-            self._pending.append(source_id)
+            # Only an explicit manual check requested after a pause may recover it.
+            self._pending.append((source_id, bool(issue and manual)))
             if self._worker is None:
                 self._worker = threading.Thread(target=self._drain_queue, name="werss-sync", daemon=True)
                 self._worker.start()
@@ -757,17 +771,22 @@ class SyncService:
                 if not self._pending:
                     self._worker = None
                     return
-                source_id = self._pending.pop(0)
+                source_id, recovery = self._pending.pop(0)
             try:
                 # Explicit requests wait behind the one active task, never race it.
-                result = self.sync_source(source_id, wait=True)
+                result = self.sync_source(source_id, wait=True, allow_recovery=recovery)
                 if result.status in {"auth_expired", "risk_control"}:
                     with self._queue_lock:
-                        for pending_id in self._pending:
+                        for pending_id, _ in self._pending:
                             self._queued.discard(pending_id)
                         self._pending.clear()
             except FetcherError:
-                pass  # A source may be deleted while it is waiting.
+                # A source may be deleted, or a different operation may have paused the account.
+                if self.account_issue():
+                    with self._queue_lock:
+                        for pending_id, _ in self._pending:
+                            self._queued.discard(pending_id)
+                        self._pending.clear()
             except Exception:
                 # Keep the worker usable after an unexpected local/database error.
                 # Never log a response or credential as part of a background failure.
@@ -790,14 +809,28 @@ class SyncService:
             timeout=self.timeout,
             min_interval=self.request_interval,
             version_headers=headers,
+            limiter=self._rate_limiter,
         )
 
     def refresh_credentials(self) -> WeReadCredentials:
+        """Explicit refresh, serialized with content requests."""
+        if not self._lock.acquire(blocking=False):
+            raise FetcherError("已有同步任务正在运行，请稍后再试")
+        try:
+            record = self._refresh_credentials_locked()
+            self.clear_account_issue()
+            return record
+        finally:
+            self._lock.release()
+
+    def _refresh_credentials_locked(self) -> WeReadCredentials:
         """Refresh the active account and persist rotated credentials.
 
         There is no retry loop: a failed refresh is surfaced to the caller so the UI can ask for
         a new QR login instead of hammering /login.
         """
+        if self.account_issue() == "risk_control":
+            raise FetcherError("请先在官方应用完成人工验证，再手动检查一次")
         with self._refresh_lock:
             record = self.credentials.get_record()
             if not record.can_refresh:
@@ -805,11 +838,13 @@ class SyncService:
             if not record.profile.startswith("eink"):
                 raise FetcherError("当前会话不是 Web 扫码创建的可续期会话，请重新扫码登录后再使用自动续期")
             try:
+                self._rate_limiter.wait()
                 refreshed = self.auth_client.refresh(record)
             except WeReadAuthError as exc:
                 self.db.set_setting("account_issue", "auth_expired")
                 raise AuthExpiredError(str(exc)) from exc
-            self.save_credentials(refreshed)
+            # A token refresh alone does not prove that content requests work.
+            self.credentials.save_record(refreshed)
             return refreshed
 
     def _get_articles_with_auto_refresh(self, source: Source) -> list[Article]:
@@ -821,19 +856,21 @@ class SyncService:
             # Exactly one refresh + one retry.  Risk-control errors are never used as a trigger
             # for credential rotation and are never automatically retried.
             try:
-                refreshed = self.refresh_credentials()
+                refreshed = self._refresh_credentials_locked()
             except FetcherError as exc:
                 raise AuthExpiredError(str(exc)) from exc
             client = self._client_for(refreshed)
             return client.get_articles(source.book_id, count=20, synckey=0)
 
-    def sync_source(self, source_id: int, *, wait: bool = False) -> SyncResult:
+    def sync_source(self, source_id: int, *, wait: bool = False, allow_recovery: bool = True) -> SyncResult:
         source = self.db.get_source(source_id)
         if not source:
             raise FetcherError("公众号不存在")
         if not self._lock.acquire(blocking=wait):
             raise FetcherError("已有同步任务正在运行，请稍后再试")
         try:
+            if self.account_issue() and not allow_recovery:
+                raise FetcherError("账号需要处理，自动请求已暂停")
             run_id = self.db.mark_sync_start(source.id)
             try:
                 articles = self._get_articles_with_auto_refresh(source)
@@ -849,7 +886,9 @@ class SyncService:
             except RiskControlError as exc:
                 result = SyncResult(source.id, 0, 0, 0, "risk_control", str(exc))
             except AuthExpiredError as exc:
-                result = SyncResult(source.id, 0, 0, 0, "auth_expired", str(exc))
+                # A failed explicit check does not clear a previous platform risk pause.
+                status = "risk_control" if self.account_issue() == "risk_control" else "auth_expired"
+                result = SyncResult(source.id, 0, 0, 0, status, str(exc))
             except Exception as exc:
                 result = SyncResult(source.id, 0, 0, 0, "error", str(exc))
             self.db.mark_sync_finish(source, run_id, result)
@@ -898,7 +937,7 @@ class SyncService:
                 return client.resolve_article_url(review_id)
             except AuthExpiredError:
                 try:
-                    refreshed = self.refresh_credentials()
+                    refreshed = self._refresh_credentials_locked()
                 except FetcherError as exc:
                     raise AuthExpiredError(str(exc)) from exc
                 return self._client_for(refreshed).resolve_article_url(review_id)
@@ -913,13 +952,20 @@ class SyncService:
         article = self.db.article_by_review(review_id)
         if not article:
             raise FetcherError("文章不存在")
-        if article.url:
+        if not article.needs_url_repair:
             return article.url
-        url = self._resolve_url_with_auto_refresh(review_id)
-        if not url:
-            raise FetcherError("微信读书文章详情未返回 mpInfo.doc_url")
-        self.db.set_article_url(review_id, url)
-        return url
+        if not self._lock.acquire(blocking=False):
+            raise FetcherError("已有同步任务正在运行，请稍后再试")
+        try:
+            if self.account_issue():
+                raise FetcherError("账号需要处理，请完成验证并成功手动同步后再补全")
+            url = self._resolve_url_with_auto_refresh(review_id)
+            if not url:
+                raise FetcherError("微信读书文章详情未返回 mpInfo.doc_url")
+            self.db.set_article_url(review_id, url)
+            return url
+        finally:
+            self._lock.release()
 
     def backfill_source_urls(self, source_id: int, limit: int = 5) -> tuple[int, int]:
         source = self.db.get_source(source_id)
@@ -928,6 +974,8 @@ class SyncService:
         if not self._lock.acquire(blocking=False):
             raise FetcherError("已有同步任务正在运行，请稍后再试")
         try:
+            if self.account_issue():
+                raise FetcherError("账号需要处理，请完成验证并成功手动同步后再补全")
             missing = self.db.missing_url_articles(source.book_id, limit=limit)
             if not missing:
                 return 0, 0
@@ -961,7 +1009,7 @@ class SyncService:
         source = random.choice(sources)
         try:
             resolved, failed = self.backfill_source_urls(source.id, limit=5)
-            return {"status": "ok", "resolved": resolved, "failed": failed, "source_id": source.id, "source_name": source.name}
+            return {"status": "partial" if failed else "ok", "resolved": resolved, "failed": failed, "source_id": source.id, "source_name": source.name}
         except _PartialBackfillError as exc:
             return {"status": "interrupted", "resolved": exc.resolved, "failed": exc.failed, "source_id": source.id, "source_name": source.name, "error": str(exc)}
         except (RiskControlError, AuthExpiredError) as exc:
@@ -1077,10 +1125,12 @@ class Scheduler:
         self.service = service
         self.poll_seconds = max(10, int(poll_seconds))
         self.enabled = self.db.get_setting("scheduler_enabled", "1") != "0"
+        self.auto_sync_enabled = self.db.get_setting("auto_sync_enabled", "1") != "0"
         self.backfill_enabled = self.db.get_setting("backfill_enabled", "0") == "1"
         self._backfill_interval = int(self.db.get_setting("backfill_interval_minutes", "60"))
         self._backfill_last_run = int(self.db.get_setting("backfill_last_run_at", "0"))
         self._stop = threading.Event()
+        self._backfill_run_lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -1092,6 +1142,14 @@ class Scheduler:
 
     def stop(self) -> None:
         self._stop.set()
+
+    @property
+    def sync_enabled(self) -> bool:
+        return self.enabled and self.auto_sync_enabled
+
+    def set_auto_sync_enabled(self, enabled: bool) -> None:
+        self.auto_sync_enabled = enabled
+        self.db.set_setting("auto_sync_enabled", "1" if enabled else "0")
 
     def set_backfill_enabled(self, enabled: bool) -> None:
         self.backfill_enabled = enabled
@@ -1111,12 +1169,34 @@ class Scheduler:
 
     def maybe_backfill(self) -> dict[str, Any] | None:
         """Run a backfill round if enabled and interval has elapsed. Returns result or None."""
-        if not self.backfill_enabled or self.service.account_issue() or self.service.has_pending_sync():
+        if (not self.enabled or not self.backfill_enabled
+                or not self.service.credentials.status()["configured"]
+                or self.service.account_issue() or self.service.has_pending_sync()):
             return None
-        now = int(time.time())
-        if now - self._backfill_last_run < self._backfill_interval * 60:
+        if not self._backfill_run_lock.acquire(blocking=False):
             return None
-        return self._do_backfill(now)
+        try:
+            now = int(time.time())
+            if now - self._backfill_last_run < self._backfill_interval * 60:
+                return None
+            return self._do_backfill(now)
+        finally:
+            self._backfill_run_lock.release()
+
+    def run_backfill_now(self) -> dict[str, Any]:
+        """One explicit round, even when automatic jobs are disabled; never bypass account pause."""
+        if not self._backfill_run_lock.acquire(blocking=False):
+            raise FetcherError("已有补全任务正在运行，请稍后再试")
+        try:
+            if not self.service.credentials.status()["configured"]:
+                raise FetcherError("请先连接微信读书账号")
+            if self.service.account_issue():
+                raise FetcherError("账号需要处理，请完成验证并成功手动同步后再补全")
+            if self.service.has_pending_sync():
+                raise FetcherError("已有同步任务正在运行，请稍后再试")
+            return self._do_backfill(int(time.time()))
+        finally:
+            self._backfill_run_lock.release()
 
     def _do_backfill(self, now: int) -> dict[str, Any]:
         self._backfill_last_run = now
@@ -1136,17 +1216,19 @@ class Scheduler:
     def _run(self) -> None:
         while not self._stop.is_set():
             if self.enabled and self.service.credentials.status()["configured"] and not self.service.account_issue():
-                for source in self.db.due_sources():
-                    if self._stop.is_set() or self.service.account_issue():
-                        break
-                    if self.service.is_queued(source.id):
-                        continue
+                if self.auto_sync_enabled:
+                    for source in self.db.due_sources():
+                        if self._stop.is_set() or not self.sync_enabled or self.service.account_issue():
+                            break
+                        if self.service.is_queued(source.id):
+                            continue
+                        try:
+                            self.service.queue_sync(source.id)
+                        except Exception:
+                            pass
+                if not self._stop.is_set():
                     try:
-                        self.service.queue_sync(source.id)
+                        self.maybe_backfill()
                     except Exception:
                         pass
-                try:
-                    self.maybe_backfill()
-                except Exception:
-                    pass
             self._stop.wait(self.poll_seconds)

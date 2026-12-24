@@ -634,6 +634,13 @@ mpInfo.doc_url
 
 所以文章可以已经同步成功，但 `articles.url` 为空。
 
+原文链接来源由 `articles.url_source` 记录：`upstream`（直接提供）、`backfilled`（详情接口提供）、`derived`（仅有推导依据）、`missing`（缺失）、`unknown`（升级前历史数据）。升级保留历史 URL，不批量检查非空历史链接。来源未知的链接仍可查看，并可手动补全确认。
+
+参考社区贡献者 cczhong11 的 PR #27，仅在 RSS 和页面输出时，对严格匹配 `<book_id>_<22位token>` 的 reviewId 进行短链推导，显示未确认状态。推导结果不写入真实 URL，不改变 GUID，也不取消补全入口。详情接口必须给出有效微信文章 URL 才能确认为已补全。
+
+从文章页收藏时使用稳定 reviewId；只允许已确认链接，并沿用同一条收藏的标签、备注。旧收藏仅在规范化 URL 完全匹配时关联，不猜测不同 URL 是否为同一篇文章。
+
+
 ### 9.2 回填协议
 
 `WeReadMobileClient.resolve_article_url(review_id)`：

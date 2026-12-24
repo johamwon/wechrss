@@ -8,7 +8,7 @@
     <a href="https://github.com/johamwon/wechrss/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/johamwon/wechrss/ci.yml?branch=main&style=flat-square&label=CI" alt="CI status"></a>
     <a href="https://github.com/johamwon/wechrss/blob/main/LICENSE"><img src="https://img.shields.io/github/license/johamwon/wechrss?style=flat-square" alt="MIT license"></a>
     <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+">
-    <img src="https://img.shields.io/badge/version-4.2.0-16845b?style=flat-square" alt="Version 4.2.0">
+    <img src="https://img.shields.io/badge/version-4.3.0-16845b?style=flat-square" alt="Version 4.2.0">
     <a href="https://github.com/johamwon/wechrss/stargazers"><img src="https://img.shields.io/github/stars/johamwon/wechrss?style=flat-square&logo=github&label=stars" alt="GitHub stars"></a>
   </p>
 
@@ -101,7 +101,7 @@ bash start.sh
 
 启用管理密码后，可在订阅详情生成「阅读器专用链接」。令牌只允许读取该公众号的 Feed，不提供管理权限。更换令牌会立即撤销旧专用链接；不要把专用链接提交到公开位置。
 
-页面会持续提示登录过期、人工验证、同步错误和较长时间未成功。上次尝试、上次成功和最近新文章分别记录；无新增文章不等于同步失败。登录失效或风控时，请按页面提示处理，不要连续重复请求。
+页面会持续提示登录过期、人工验证、同步错误和较长时间未成功。上次尝试、上次成功和最近新文章分别记录；无新增文章不等于同步失败。登录失效或风控时，请按页面提示处理，不要连续重复请求。后台同步与自动补全共用同一请求间隔和串行锁；在设置中可以分别启用两个任务，也可用后台总开关暂停自动任务。遇到人工验证要求时两者均暂停，完成官方应用的验证后再手动同步检查一次。
 
 <details>
 <summary><strong>使用 Docker Compose</strong></summary>
@@ -150,7 +150,7 @@ flowchart LR
     E --> F[任意 RSS 阅读器]
 ```
 
-WechRss 获取并保存文章的标题、发布时间、封面、摘要和微信原文链接。Feed 始终把阅读行为带回原文页面，Web 与 CLI 默认流程不会抓取或保存文章正文。
+WechRss 获取并保存文章的标题、发布时间、封面、摘要和微信原文链接。Feed 将阅读行为带回原文页面，Web 与 CLI 默认流程不会抓取或保存文章正文。如果上游未提供原文链接，符合格式的 reviewId 可以用作本地推导短链（未经确认），不会写入已确认 URL；网页保留手动确认入口。
 
 ## 🔒 部署与使用边界
 
