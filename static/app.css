@@ -426,7 +426,7 @@ code {
   to { transform: rotate(360deg); }
 }
 
-#feed-setup, .settings-section { scroll-margin-top: 90px; }
+#feed-setup, #subscriptions, .settings-section { scroll-margin-top: 90px; }
 
 .icon-button {
   display: inline-grid;
