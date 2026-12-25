@@ -79,7 +79,7 @@
           </span>
         </a>
         <div class="source-schedule">
-          <span>{{ '下次同步' if s.enabled and experience.configured and not experience.account_issue and scheduler_enabled else '自动同步' }}</span>
+          <span data-live="next-label-{{ s.id }}">{{ '下次同步' if s.enabled and experience.configured and not experience.account_issue and scheduler_enabled else '自动同步' }}</span>
           <strong data-live="next-{{ s.id }}" title="{{ fmt_ts(s.next_sync_at) }}">{{ fmt_relative_ts(s.next_sync_at) if s.enabled and experience.configured and not experience.account_issue and scheduler_enabled else experience.sync_label if s.enabled else '已暂停' }}</strong>
         </div>
         <div class="source-actions">

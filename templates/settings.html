@@ -10,7 +10,7 @@
 <div class="settings-layout">
   <aside class="settings-nav" aria-label="设置导航">
     <a href="#login" class="active"><span>账号连接</span><small>{{ '已登录' if credential_status.configured else '未登录' }}</small></a>
-    <a href="#scheduler"><span>自动同步</span><small>{{ experience.sync_label }}</small></a>
+    <a href="#scheduler"><span>自动同步</span><small data-sync-label>{{ experience.sync_label }}</small></a>
     <a href="#feed-address"><span>Feed 地址</span></a>
     <a href="#backfill"><span>自动补全</span><small>{{ '已开启' if backfill_enabled else '已关闭' }}</small></a>
     <a href="#webhooks"><span>Webhook 推送</span><small>{{ webhooks|length ~ ' 个' if webhooks else '未配置' }}</small></a>
