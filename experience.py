@@ -89,7 +89,7 @@ def diagnose_feed(base_url: str, target: str, *, password_required: bool, token_
 
 def source_health(source: Source, *, configured: bool, scheduler_enabled: bool,
                   account_issue: str = "", queued: bool = False, now: int | None = None,
-                  risk_until: int = 0) -> dict:
+                  risk_until: int = 0, risk_paused: bool = False) -> dict:
     now = int(time.time()) if now is None else now
     status = source.last_status
     if not configured:
@@ -105,6 +105,9 @@ def source_health(source: Source, *, configured: bool, scheduler_enabled: bool,
     elif account_issue == "risk_control":
         code, title, message, action, href = (
             "risk_control", "冷却已结束，待手动检查", "确认官方应用中账号正常后再检查。只会发送一次请求；读取到文章后自动同步才会恢复。", "查看订阅", f"/sources/{source.id}")
+    elif account_issue == "auth_expired" and risk_paused:
+        code, title, message, action, href = (
+            "auth_expired", "恢复检查时发现登录已过期", "请先在设置中点击「立即续期」；没有该按钮或续期失败时，再重新扫码。完成后需再手动检查一次。", "处理账号连接", "/settings#login")
     elif account_issue == "auth_expired":
         code, title, message, action, href = (
             "auth_expired", "微信读书登录已过期", "自动续期未能恢复连接，自动同步已暂停。重新扫码后请同步一次确认。", "重新扫码", "/settings?next=onboarding#login")

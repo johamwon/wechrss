@@ -228,3 +228,31 @@ def test_pages_explain_cooldown_then_offer_probe(env):
     assert env.app._onboarding()["step"] == 3
     _, body = call_wsgi(env.app, "/api/experience")
     assert json.loads(body)["alerts"][0]["key"] == "risk_control:ready"
+
+
+def test_open_pages_can_refresh_risk_dependent_controls(env):
+    page = f"/sources/{env.sources[0].id}"
+    env.service.guard.trip()
+    until = env.service.guard.state().until
+    _, body = call_wsgi(env.app, page)
+    assert f'data-account-state="risk_control:{until}"' in body.decode()
+    assert 'data-live="sync-button" disabled' in body.decode()
+    _, body = call_wsgi(env.app, "/settings")
+    assert 'data-live="refresh-button" disabled' in body.decode()
+    expire_cooldown(env)
+    _, body = call_wsgi(env.app, page)
+    assert 'data-account-state="risk_control:0"' in body.decode()
+    assert 'data-live="sync-button" disabled' not in body.decode()
+    _, body = call_wsgi(env.app, "/")
+    assert 'href="/#subscriptions"' in body.decode()
+    assert 'id="subscriptions"' in body.decode()
+
+
+def test_expired_login_during_probe_suggests_refresh_first(env):
+    env.service.guard.trip()
+    expire_cooldown(env)
+    env.response = Response({"errcode": -2012})
+    env.service.sync_source(env.sources[0].id)
+    _, body = call_wsgi(env.app, f"/sources/{env.sources[0].id}")
+    assert "立即续期" in body.decode()
+    assert "自动续期未能恢复连接" not in body.decode()

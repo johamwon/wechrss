@@ -188,18 +188,19 @@ class WebApp:
         for source in sources:
             health = source_health(source, configured=configured, scheduler_enabled=self.scheduler.enabled,
                                    account_issue=issue, queued=self.service.is_queued(source.id),
-                                   risk_until=risk.until if cooling else 0)
+                                   risk_until=risk.until if cooling else 0, risk_paused=risk.active)
             items.append({"id": source.id, "name": source.name or source.book_id,
                           "status": source.last_status, "last_success_at": source.last_success_at,
                           "last_new_at": source.last_new_at, "article_count": source.article_count,
                           "health": health})
         alerts = []
         if configured and issue in {"auth_expired", "risk_control"}:
-            text = ("登录已过期，请重新扫码；自动同步已暂停。" if issue == "auth_expired" else
+            text = ("恢复检查时发现登录已过期。请先在设置中续期，不行再重新扫码，然后再手动检查一次。" if issue == "auth_expired" and risk.active else
+                    "登录已过期，请重新扫码；自动同步已暂停。" if issue == "auth_expired" else
                     f"已停止访问微信读书，最早 {fmt_ts(risk.until)} 可手动检查一次。请先在官方应用确认账号正常。" if cooling else
                     "冷却已结束。确认官方应用中账号正常后，选择一个订阅手动检查一次；成功后自动同步会恢复。")
             alerts.append({"key": issue if issue == "auth_expired" or cooling else "risk_control:ready", "title": "账号连接需要处理", "message": text,
-                           "href": "/settings?next=onboarding#login" if issue == "auth_expired" or cooling else "/",
+                           "href": "/settings?next=onboarding#login" if issue == "auth_expired" or cooling else "/#subscriptions",
                            "action": "处理账号连接" if issue == "auth_expired" else "查看账号状态" if cooling else "选择订阅"})
         for item in items:
             health = item["health"]
@@ -243,7 +244,7 @@ class WebApp:
                 "health": source_health(source, configured=self.credentials.status()["configured"],
                                         scheduler_enabled=self.scheduler.enabled,
                                         account_issue=self.service.account_issue(), queued=self.service.is_queued(source.id),
-                                        risk_until=risk.until if risk.cooling() else 0)}
+                                        risk_until=risk.until if risk.cooling() else 0, risk_paused=risk.active)}
 
     def _safe_return_path(self, environ) -> str:
         referer = environ.get("HTTP_REFERER", "")

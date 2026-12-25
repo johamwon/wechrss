@@ -100,6 +100,27 @@
   });
 
   const alertPanel = document.querySelector("[data-health-alerts]");
+  let accountState = alertPanel?.dataset.accountState;
+
+  // Forms keep their input: only server-rendered status fragments are replaced.
+  async function refreshAccountViews(nextState) {
+    if (document.querySelector("[data-live-reload]")) {
+      window.location.reload();
+      return;
+    }
+    if (document.querySelector("[data-live]")) {
+      const response = await fetch(window.location.href, { cache: "no-store", credentials: "same-origin" });
+      if (!response.ok) throw new Error("page unavailable");
+      const fresh = new DOMParser().parseFromString(await response.text(), "text/html");
+      if (fresh.querySelector("[data-sync-watch]")) return;
+      document.querySelectorAll("[data-live]").forEach((node) => {
+        const next = fresh.querySelector('[data-live="' + node.dataset.live + '"]');
+        if (next && !node.dataset.busy && !node.hasAttribute("data-sync-watch")) node.replaceWith(next);
+      });
+    }
+    accountState = nextState;
+  }
+
   async function pollHealth() {
     if (document.hidden) {
       setTimeout(pollHealth, 20000);
@@ -139,6 +160,8 @@
         alertPanel.dataset.alertKeys = keys;
         if (alerts.length) showToast("有订阅需要处理，请查看页面顶部提示");
       }
+      const nextState = state.account_issue + ":" + state.risk_until;
+      if (alertPanel && nextState !== accountState) await refreshAccountViews(nextState);
     } catch (_) {
       // A disconnected browser must not look like a healthy service.
       if (alertPanel && !alertPanel.querySelector("[data-offline]")) {

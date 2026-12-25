@@ -47,7 +47,7 @@
 </header>
 
 <main id="main-content" class="shell page-content" tabindex="-1">
-  <section class="health-alerts" data-health-alerts data-alert-keys="{{ experience.alerts|map(attribute='key')|join(',') }}" aria-label="需要处理的订阅" aria-live="polite" {% if not experience.alerts %}hidden{% endif %}>
+  <section class="health-alerts" data-health-alerts data-account-state="{{ experience.account_issue }}:{{ experience.risk_until }}" data-alert-keys="{{ experience.alerts|map(attribute='key')|join(',') }}" aria-label="需要处理的订阅" aria-live="polite" {% if not experience.alerts %}hidden{% endif %}>
     {% for alert in experience.alerts %}
     <div class="health-alert"><div><strong>{{ alert.title }}</strong><p>{{ alert.message }}</p></div><a class="button" href="{{ alert.href }}">{{ alert.action }}</a></div>
     {% endfor %}
