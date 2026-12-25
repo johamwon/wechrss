@@ -29,7 +29,7 @@
       <div class="account-summary">
         <span class="account-avatar" aria-hidden="true">{{ (credential_status.name or '微')[:1] }}</span>
         <div class="account-primary"><strong>{{ credential_status.name or ('微信读书账号' if credential_status.configured else '尚未连接账号') }}</strong><span>{{ ('VID ' ~ credential_status.vid) if credential_status.vid else '扫码登录后即可开始同步' }}</span></div>
-        <div class="account-state {{ 'ready' if credential_status.configured and not experience.account_issue else 'pending' }}"><span class="status-dot"></span>{{ '需要处理连接' if experience.account_issue else '已保存会话，待同步确认' if credential_status.configured else '等待连接' }}</div>
+        <div class="account-state {{ 'ready' if credential_status.configured and not experience.account_issue else 'pending' }}"><span class="status-dot"></span>{{ experience.sync_label if experience.account_issue else '已保存会话，待同步确认' if credential_status.configured else '等待连接' }}</div>
       </div>
 
       <div class="login-state" id="login-state">
@@ -57,7 +57,7 @@
         <form method="post" action="/settings/login/cancel"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button" id="login-cancel" type="submit">取消扫码</button></form>
         {% endif %}
         {% if credential_status.refreshable %}
-        <form method="post" action="/settings/session/refresh" data-loading-form data-loading-label="续期中…"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button" type="submit">立即续期</button></form>
+        <form method="post" action="/settings/session/refresh" data-loading-form data-loading-label="续期中…"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button" type="submit" {% if experience.risk_until %}disabled title="风控冷却期间不能续期"{% endif %}>立即续期</button></form>
         {% endif %}
       </div>
 

@@ -719,7 +719,8 @@ ContentBlockedError
 HTTP：
 
 ```text
-401/403 -> AuthExpiredError
+401     -> AuthExpiredError
+403     -> 响应含 -2012 时为 AuthExpiredError，否则为 RiskControlError
 429     -> RiskControlError
 ```
 
@@ -1166,35 +1167,19 @@ SyncService.sync_source()
 
 ---
 
-## 20. 如何增加风控退避状态机
+## 20. 风控冷却状态机
 
-当前：
+由 `request_guard.py` 的 `RequestGuard` 实现。列表、补全链接和续期请求都经过它，共用一个限速器；扫码登录由用户主动发起，不经过它。
 
-```text
-RiskControlError -> 本次 sync_run = risk_control
-```
-
-如果需要更稳健，可以新增：
+状态保存在 `app_settings.risk_state`（`active`、`triggered_at`、`until`、`level`），与只表示登录状态的 `account_issue` 分开：
 
 ```text
-account_state
-risk_until
-risk_level
-last_risk_code
+RiskControlError
+ -> 冷却 24 小时；7 天内再次触发为 72 小时
+ -> 冷却期间，请求在发出前抛出 RiskPausedError
+ -> 冷却结束后，仅允许手动同步发送一次试探请求（不自动续期或重试）
+ -> 试探读取到文章后解除；空结果或其他错误保持暂停
 ```
-
-推荐行为：
-
-```text
--2041
- -> 标记账号待人工验证
- -> 暂停该账号所有自动同步
- -> Web 显示状态
- -> 用户人工完成验证
- -> 手工“重新检测”
-```
-
-对于真正的短期限频，可以用保守指数退避。
 
 不建议：
 

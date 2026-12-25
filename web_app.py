@@ -23,7 +23,7 @@ from dotenv import load_dotenv
 
 from experience import diagnose_feed, normalize_public_url, source_health
 from library import Library
-from service import AppDB, CredentialStore, Scheduler, SyncService
+from service import AppDB, CredentialStore, Scheduler, SyncService, _PartialBackfillError
 from weread_auth import LoginManager, WeReadAuthClient
 from wechat_mp_fetcher import FetcherError, render_rss
 
@@ -181,11 +181,14 @@ class WebApp:
     def _experience(self) -> dict:
         configured = self.credentials.status()["configured"]
         issue = self.service.account_issue()
+        risk = self.service.guard.state()
+        cooling = risk.cooling()
         sources = self.db.list_sources()
         items = []
         for source in sources:
             health = source_health(source, configured=configured, scheduler_enabled=self.scheduler.enabled,
-                                   account_issue=issue, queued=self.service.is_queued(source.id))
+                                   account_issue=issue, queued=self.service.is_queued(source.id),
+                                   risk_until=risk.until if cooling else 0)
             items.append({"id": source.id, "name": source.name or source.book_id,
                           "status": source.last_status, "last_success_at": source.last_success_at,
                           "last_new_at": source.last_new_at, "article_count": source.article_count,
@@ -193,9 +196,11 @@ class WebApp:
         alerts = []
         if configured and issue in {"auth_expired", "risk_control"}:
             text = ("登录已过期，请重新扫码；自动同步已暂停。" if issue == "auth_expired" else
-                    "平台要求人工验证，自动同步已暂停。请在官方应用完成验证，等待后手动检查。")
-            alerts.append({"key": issue, "title": "账号连接需要处理", "message": text,
-                           "href": "/settings?next=onboarding#login", "action": "处理账号连接"})
+                    f"已停止访问微信读书，最早 {fmt_ts(risk.until)} 可手动检查一次。请先在官方应用确认账号正常。" if cooling else
+                    "冷却已结束。确认官方应用中账号正常后，选择一个订阅手动检查一次；成功后自动同步会恢复。")
+            alerts.append({"key": issue if issue == "auth_expired" or cooling else "risk_control:ready", "title": "账号连接需要处理", "message": text,
+                           "href": "/settings?next=onboarding#login" if issue == "auth_expired" or cooling else "/",
+                           "action": "处理账号连接" if issue == "auth_expired" else "查看账号状态" if cooling else "选择订阅"})
         for item in items:
             health = item["health"]
             if health["code"] in {"error", "stale", "retry"}:
@@ -203,10 +208,12 @@ class WebApp:
                                "title": item["name"] + "：" + health["title"],
                                "message": health["message"], "href": health["href"], "action": health["action"]})
         connection_label = ("等待账号连接" if not configured else
-                            "需要人工验证" if issue == "risk_control" else
+                            "风控冷却中" if cooling else
+                            "待手动检查" if issue == "risk_control" else
                             "需要重新扫码" if issue == "auth_expired" else
                             "已暂停" if not self.scheduler.enabled else "已开启")
-        return {"configured": configured, "account_issue": issue, "sync_label": connection_label,
+        return {"configured": configured, "account_issue": issue, "risk_until": risk.until if cooling else 0,
+                "sync_label": connection_label,
                 "sources": items, "alerts": alerts[:8],
                 "onboarding_complete": any(source.feed_verified_at for source in sources)}
 
@@ -214,7 +221,7 @@ class WebApp:
         sources = self.db.list_sources()
         selected = self.db.get_setting("onboarding_source_id")
         source = next((s for s in sources if str(s.id) == selected), sources[0] if sources else None)
-        if not self.credentials.status()["configured"] or self.service.account_issue() in {"auth_expired", "risk_control"}:
+        if not self.credentials.status()["configured"] or self.service.guard.state().cooling() or self.service.account_issue() == "auth_expired":
             step = 1
         elif source is None:
             step = 2
@@ -228,13 +235,15 @@ class WebApp:
         return {"step": step, "source": source}
 
     def _feed_context(self, source, environ, target="local") -> dict:
+        risk = self.service.guard.state()
         return {"source": source, "feed_url": self._feed_url(source, environ),
                 "diagnosis": diagnose_feed(self._feed_base_url(environ), target,
                                            password_required=bool(self.admin_password),
                                            token_available=bool(source.feed_token)),
                 "health": source_health(source, configured=self.credentials.status()["configured"],
                                         scheduler_enabled=self.scheduler.enabled,
-                                        account_issue=self.service.account_issue(), queued=self.service.is_queued(source.id))}
+                                        account_issue=self.service.account_issue(), queued=self.service.is_queued(source.id),
+                                        risk_until=risk.until if risk.cooling() else 0)}
 
     def _safe_return_path(self, environ) -> str:
         referer = environ.get("HTTP_REFERER", "")
@@ -532,7 +541,10 @@ class WebApp:
             if m and method == "POST":
                 form = self._form(environ); self._require_csrf(form)
                 source_id = int(m.group(1))
-                resolved, failed = self.service.backfill_source_urls(source_id, limit=5)
+                try:
+                    resolved, failed = self.service.backfill_source_urls(source_id, limit=5)
+                except _PartialBackfillError as exc:
+                    raise FetcherError(str(exc)) from exc
                 if self._accepts_json(environ):
                     return self._json(start_response, {"success": True, "resolved": resolved, "failed": failed})
                 msg = f"原文链接补全：成功 {resolved}，失败 {failed}；每次最多处理 5 篇"
@@ -793,6 +805,8 @@ class WebApp:
             return self._render(start_response, "error.html", status="404 Not Found", error="这个页面不存在，或地址已经发生变化。")
         except (FetcherError, ValueError) as exc:
             if method == "POST":
+                if self._accepts_json(environ):
+                    return self._json(start_response, {"success": False, "message": str(exc)})
                 target = self._safe_return_path(environ)
                 sep = "&" if "?" in target else "?"
                 return self._redirect(start_response, target + sep + "error=" + quote(str(exc)))

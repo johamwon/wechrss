@@ -38,6 +38,10 @@ class WeReadAuthError(RuntimeError):
     pass
 
 
+class WeReadRiskError(WeReadAuthError):
+    pass
+
+
 class QRExpiredError(WeReadAuthError):
     pass
 
@@ -325,8 +329,17 @@ class WeReadAuthClient:
             data=json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
             timeout=self.timeout,
         )
-        payload = self._json_response(response, "微信读书凭证续期")
+        if response.status_code == 429:
+            raise WeReadRiskError("HTTP 429: 续期请求过于频繁")
+        try:
+            payload = self._json_response(response, "微信读书凭证续期")
+        except WeReadAuthError as exc:
+            if response.status_code == 403:
+                raise WeReadRiskError("HTTP 403: 续期被拒绝且原因不明") from exc
+            raise
         code, msg = self._payload_error(payload)
+        if code in {-2041, -2010} or (response.status_code == 403 and code != -2012):
+            raise WeReadRiskError(f"续期返回风控/限频错误 {code or 403}: {msg}".strip())
         access_token = str(payload.get("accessToken") or "")
         if not response.ok or not access_token:
             raise WeReadAuthError(f"凭证续期失败: {code or response.status_code} {msg}".strip())

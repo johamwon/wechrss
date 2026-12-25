@@ -11,8 +11,8 @@
 {% if onboarding.step == 1 %}
 <section class="card onboarding-body"><h2>连接你的微信读书账号</h2>
   <p>使用手机微信扫码，确认后即可读取公众号文章列表。登录凭证保存在你的部署环境中。</p>
-  {% if experience.account_issue == 'risk_control' %}<p>请先在官方微信或微信读书中完成人工验证，等待后重新连接；自动同步已暂停。</p>{% endif %}
-  <a class="button primary" href="/settings?next=onboarding#login">{{ '重新扫码连接' if experience.configured else '连接微信读书' }} →</a>
+  {% if experience.risk_until %}<p>平台限制了请求，最早 {{ fmt_ts(experience.risk_until) }} 可手动检查一次。请先在官方微信或微信读书中确认账号正常；重新扫码不会缩短等待时间。</p>{% endif %}
+  {% if not experience.risk_until or not experience.configured %}<a class="button primary" href="/settings?next=onboarding#login">{{ '重新扫码连接' if experience.configured else '连接微信读书' }} →</a>{% endif %}
 </section>
 {% elif onboarding.step == 2 %}
 <section class="card onboarding-body"><h2>从一个常读的公众号开始</h2><p>在微信中打开它的一篇文章，点击右上角“复制链接”，再粘贴到这里。</p>

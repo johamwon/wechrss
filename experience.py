@@ -88,7 +88,8 @@ def diagnose_feed(base_url: str, target: str, *, password_required: bool, token_
 
 
 def source_health(source: Source, *, configured: bool, scheduler_enabled: bool,
-                  account_issue: str = "", queued: bool = False, now: int | None = None) -> dict:
+                  account_issue: str = "", queued: bool = False, now: int | None = None,
+                  risk_until: int = 0) -> dict:
     now = int(time.time()) if now is None else now
     status = source.last_status
     if not configured:
@@ -97,9 +98,13 @@ def source_health(source: Source, *, configured: bool, scheduler_enabled: bool,
     elif queued or (status == "running" and now - source.updated_at < 600):
         code, title, message, action, href = (
             "running", "同步中" if status == "running" else "已排队", "完成后本页会自动更新，请稍候。", "", "")
+    elif account_issue == "risk_control" and risk_until > now:
+        until = time.strftime("%Y-%m-%d %H:%M", time.localtime(risk_until))
+        code, title, message, action, href = (
+            "risk_control", "风控冷却中", f"已停止访问微信读书，最早 {until} 可手动检查一次。请先在官方应用确认账号正常，并完成它要求的验证。", "查看账号状态", "/settings#login")
     elif account_issue == "risk_control":
         code, title, message, action, href = (
-            "risk_control", "需要在官方应用完成验证", "自动同步已暂停。请打开微信或微信读书完成人工验证，等待后再手动检查一次。", "查看处理方法", "/settings#login")
+            "risk_control", "冷却已结束，待手动检查", "确认官方应用中账号正常后再检查。只会发送一次请求；读取到文章后自动同步才会恢复。", "查看订阅", f"/sources/{source.id}")
     elif account_issue == "auth_expired":
         code, title, message, action, href = (
             "auth_expired", "微信读书登录已过期", "自动续期未能恢复连接，自动同步已暂停。重新扫码后请同步一次确认。", "重新扫码", "/settings?next=onboarding#login")
