@@ -90,21 +90,51 @@ class Library:
     def bookmarks(self, query: str):
         with closing(self.db.connect()) as conn:
             return conn.execute(
-                "SELECT * FROM inbox_articles WHERE instr(lower(title || ' ' || tags || ' ' || note || ' ' || url), "
-                "lower(?)) > 0 OR ? = '' ORDER BY id DESC", (query, query)
+                """SELECT * FROM (
+                    SELECT b.id, b.title, b.tags, b.note, b.url_key, b.review_id,
+                           CASE WHEN a.url_source IN ('upstream','backfilled') AND a.url<>''
+                                THEN a.url ELSE b.url END AS url
+                    FROM inbox_articles b LEFT JOIN articles a ON b.review_id=a.review_id
+                ) WHERE instr(lower(title || ' ' || tags || ' ' || note || ' ' || url), lower(?)) > 0
+                  OR ? = '' ORDER BY id DESC""", (query, query)
             ).fetchall()
 
-    def save_bookmark(self, url: str, title: str, tags: str, note: str) -> bool:
+    def save_bookmark(self, url: str, title: str, tags: str, note: str, review_id: str = "") -> bool:
         url = bookmark_url(url)
+        key = url.split("&sn=", 1)[0]
         title, tags, note = title.strip(), tags.strip(), note.strip()
         if len(title) > 200 or len(tags) > 120 or len(note) > 1000:
             raise FetcherError("标题、标签、备注最多分别为 200、120、1000 字")
         with closing(self.db.connect()) as conn, conn:
-            result = conn.execute(
-                "INSERT INTO inbox_articles(url,url_key,title,tags,note) VALUES (?,?,?,?,?) ON CONFLICT(url_key) DO NOTHING",
-                (url, url.split("&sn=", 1)[0], title, tags, note),
-            )
-            return bool(result.rowcount)
+            conn.execute("BEGIN IMMEDIATE")
+            if review_id:
+                row = conn.execute("SELECT url,url_source FROM articles WHERE review_id=?", (review_id,)).fetchone()
+                if not row or row["url_source"] not in {"upstream", "backfilled"}:
+                    raise FetcherError("请先补全并确认这篇文章的原文链接")
+                if bookmark_url(row["url"]).split("&sn=", 1)[0] != key:
+                    raise FetcherError("原文链接已变更，请返回文章页后重新收藏")
+                if conn.execute("SELECT 1 FROM inbox_articles WHERE review_id=?", (review_id,)).fetchone():
+                    return False
+            # The linked article URL may have changed since the bookmark was saved.
+            for linked in conn.execute(
+                "SELECT a.url FROM inbox_articles b JOIN articles a ON b.review_id=a.review_id "
+                "WHERE a.url_source IN ('upstream','backfilled') AND a.url<>''"
+            ):
+                try:
+                    if bookmark_url(linked["url"]).split("&sn=", 1)[0] == key:
+                        return False
+                except FetcherError:
+                    continue
+            existing = conn.execute("SELECT id,review_id FROM inbox_articles WHERE url_key=?", (key,)).fetchone()
+            if existing:
+                # Exact normalized URL is sufficient to adopt an old unlinked bookmark; do not
+                # guess that two different short/long links identify the same historical article.
+                if review_id and existing["review_id"] is None:
+                    conn.execute("UPDATE inbox_articles SET review_id=? WHERE id=?", (review_id, existing["id"]))
+                return False
+            conn.execute("INSERT INTO inbox_articles(url,url_key,title,tags,note,review_id) VALUES (?,?,?,?,?,?)",
+                         (url, key, title, tags, note, review_id or None))
+            return True
 
     def remove_bookmark(self, bookmark_id: int):
         with closing(self.db.connect()) as conn, conn:

@@ -5,7 +5,8 @@
 <section class="page-heading"><h1>文章收件箱</h1><p>存一篇文章，或回头找一篇旧文。不需要订阅公众号，也不抓取正文。</p></section>
 <form class="card form-card library-section" id="bookmark" method="post" action="/inbox">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <div class="field-group"><label for="bookmark-url">微信文章链接</label><input id="bookmark-url" name="url" type="url" maxlength="4096" required value="{{ fields.url }}" placeholder="https://mp.weixin.qq.com/s/…"></div>
+  {% if fields.review_id %}<input type="hidden" name="review_id" value="{{ fields.review_id }}">{% endif %}
+  <div class="field-group"><label for="bookmark-url">微信文章链接</label><input id="bookmark-url" name="url" type="url" maxlength="4096" required {% if fields.review_id %}readonly{% endif %} value="{{ fields.url }}" placeholder="https://mp.weixin.qq.com/s/…"></div>
   <div class="field-group"><label for="bookmark-title">标题（选填）</label><input id="bookmark-title" name="title" maxlength="200" value="{{ fields.title }}"></div>
   <div class="field-group"><label for="bookmark-tags">标签（选填）</label><input id="bookmark-tags" name="tags" maxlength="120" value="{{ fields.tags }}" placeholder="例如：工作、待读"></div>
   <div class="field-group"><label for="bookmark-note">备注（选填）</label><textarea id="bookmark-note" name="note" maxlength="1000" rows="3">{{ fields.note }}</textarea></div>

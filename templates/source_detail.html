@@ -38,10 +38,12 @@
 <section class="card">
   <div class="card-header article-header">
     <div><h2>文章</h2><p>最近收录的 {{ articles|length }} 篇内容</p></div>
+    {% if has_missing_urls %}
     <form data-resolve-url="batch" method="post" action="/sources/{{ source.id }}/resolve-urls" data-loading-form data-loading-label="补全中…">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <button class="button small" type="submit">补全缺失原文链接（最多 5 篇）</button>
     </form>
+    {% endif %}
   </div>
   {% if articles %}
   <div class="article-list">
@@ -53,11 +55,12 @@
         <div class="article-meta"><time title="{{ fmt_ts(a.publish_at) }}">{{ fmt_relative_ts(a.publish_at) }}</time>{% if a.author %}<span>·</span><span>{{ a.author }}</span>{% endif %}</div>
         {% if a.summary %}<p>{{ a.summary[:140] }}{% if a.summary|length > 140 %}…{% endif %}</p>{% endif %}
         <div class="article-links">
-          {% if a.url %}
-          <a href="{{ a.url }}" target="_blank" rel="noreferrer">阅读原文 <span aria-hidden="true">↗</span></a>
-          <button class="text-button" type="button" data-copy="{{ a.url }}">复制链接</button>
-          <code class="article-url">{{ a.url }}</code>
-          {% else %}
+          {% if a.effective_url %}
+          <a href="{{ a.effective_url }}" target="_blank" rel="noreferrer">{{ "阅读原文" if a.confirmed_url else "尝试阅读（未确认）" }} <span aria-hidden="true">↗</span></a>
+          <button class="text-button" type="button" data-copy="{{ a.effective_url }}">复制链接</button>
+          <code class="article-url">{{ a.effective_url }}</code>
+          {% endif %}
+          {% if a.needs_url_repair %}
           <form data-resolve-url="single" method="post" action="/articles/{{ a.review_id }}/resolve-url" data-loading-form data-loading-label="补全中…"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="text-button" type="submit">补全原文链接</button></form>
           {% endif %}
         </div>

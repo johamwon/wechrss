@@ -296,14 +296,15 @@ def test_save_article_does_not_let_synthesized_url_overwrite_existing_url(tmp_pa
     assert _url(conn, "r3") == "https://mp.weixin.qq.com/s/REAL-TOKEN"
 
 
-def test_save_article_writes_synthesized_url_when_article_has_no_url_yet(tmp_path):
+def test_save_article_does_not_store_synthesized_url_when_article_has_no_url_yet(tmp_path):
     from wechat_mp_fetcher import Article, save_article
     conn = _db(tmp_path)
-    # 首次入库且本地无 url 时，占位地址仍应写入（保守合并只在已有 url 时拦截）
+    # 无直接来源时，不把推导地址写成真实原文 URL。
     save_article(conn, Article("r4", "MP_WXS_1", "文章", url="https://mp.weixin.qq.com/s/orig-9",
                                original_id="orig-9", publish_at=1))
     conn.commit()
-    assert _url(conn, "r4") == "https://mp.weixin.qq.com/s/orig-9"
+    assert _url(conn, "r4") == ""
+    assert conn.execute("SELECT url_source FROM articles WHERE review_id='r4'").fetchone()[0] == "derived"
 
 
 def test_save_article_keeps_original_id_when_upstream_value_is_empty(tmp_path):
