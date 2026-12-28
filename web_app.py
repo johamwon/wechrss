@@ -428,7 +428,7 @@ class WebApp:
                 return [payload] if method == "GET" else []
 
             if path == "/inbox" and method in {"GET", "POST"}:
-                fields = {"url": query.get("url", ""), "title": query.get("title", ""), "tags": "", "note": ""}
+                fields = {"url": query.get("url", ""), "title": query.get("title", ""), "tags": "", "note": "", "review_id": query.get("review_id", "")}
                 error = ""
                 if method == "POST":
                     form = self._form(environ)
@@ -481,6 +481,7 @@ class WebApp:
                 articles = self.db.get_articles(source.book_id, limit=source.rss_limit)
                 return self._render(
                     start_response, "source_detail.html", articles=articles,
+                    has_missing_urls=bool(self.db.missing_url_articles(source.book_id, limit=1)),
                     runs=self.db.recent_runs(source_id, 20), message=query.get("message", ""), error=query.get("error", ""),
                     **self._feed_context(source, environ, query.get("reader", "local")),
                     filter_rules=self.db.get_filter_rules(source_id),
@@ -542,13 +543,17 @@ class WebApp:
             if m and method == "POST":
                 form = self._form(environ); self._require_csrf(form)
                 source_id = int(m.group(1))
+                interrupted = False
                 try:
                     resolved, failed = self.service.backfill_source_urls(source_id, limit=5)
                 except _PartialBackfillError as exc:
-                    raise FetcherError(str(exc)) from exc
+                    resolved, failed, interrupted = exc.resolved, exc.failed, True
+                    msg = str(exc)
+                else:
+                    msg = f"原文链接补全：成功 {resolved}，失败 {failed}；每次最多处理 5 篇"
                 if self._accepts_json(environ):
-                    return self._json(start_response, {"success": True, "resolved": resolved, "failed": failed})
-                msg = f"原文链接补全：成功 {resolved}，失败 {failed}；每次最多处理 5 篇"
+                    return self._json(start_response, {"success": True, "resolved": resolved, "failed": failed,
+                                                       "interrupted": interrupted, "message": msg})
                 return self._redirect(start_response, f"/sources/{source_id}?message={quote(msg)}")
 
             m = re.fullmatch(r"/sources/(\d+)/toggle", path)

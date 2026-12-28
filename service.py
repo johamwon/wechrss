@@ -32,6 +32,7 @@ from wechat_mp_fetcher import (
     open_db,
     render_rss,
     save_article,
+    valid_article_url,
 )
 
 logger = logging.getLogger("wechrss.service")
@@ -98,7 +99,8 @@ CREATE TABLE IF NOT EXISTS inbox_articles (
     url_key TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
     tags TEXT NOT NULL,
-    note TEXT NOT NULL
+    note TEXT NOT NULL,
+    review_id TEXT
 );
 """
 
@@ -291,6 +293,10 @@ class AppDB:
             }.items():
                 if name not in columns:
                     conn.execute(f"ALTER TABLE sources ADD COLUMN {name} {declaration}")
+            inbox_columns = {row[1] for row in conn.execute("PRAGMA table_info(inbox_articles)")}
+            if "review_id" not in inbox_columns:
+                conn.execute("ALTER TABLE inbox_articles ADD COLUMN review_id TEXT")
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_review_id ON inbox_articles(review_id)")
             # Recover successful history without interpreting a failed attempt as success.
             conn.execute("""UPDATE sources SET last_success_at=COALESCE(
                 (SELECT MAX(finished_at) FROM sync_runs WHERE source_id=sources.id AND status='ok'),
@@ -537,17 +543,19 @@ class AppDB:
         with self.connect() as conn:
             row = conn.execute(
                 """SELECT review_id, book_id, title, summary, cover_url, url, publish_at, original_id,
-                          read_num, like_num, content_html, author
+                          read_num, like_num, content_html, author, url_source
                    FROM articles WHERE review_id=?""", (review_id,)
             ).fetchone()
         if not row:
             return None
         vals = tuple(row)
-        return Article(*vals[:10], content_html=vals[10], author=vals[11])
+        return Article(*vals[:10], content_html=vals[10], author=vals[11], url_source=vals[12])
 
     def set_article_url(self, review_id: str, url: str) -> None:
         with self.connect() as conn:
-            conn.execute("UPDATE articles SET url=?, fetched_at=? WHERE review_id=?",
+            if not valid_article_url(url):
+                raise FetcherError("微信读书未返回有效的原文链接")
+            conn.execute("UPDATE articles SET url=?, url_source='backfilled', fetched_at=? WHERE review_id=?",
                          (url.strip(), int(time.time()), review_id))
             conn.commit()
 
@@ -555,12 +563,12 @@ class AppDB:
         with self.connect() as conn:
             rows = conn.execute(
                 """SELECT review_id, book_id, title, summary, cover_url, url, publish_at, original_id,
-                          read_num, like_num, content_html, author
+                          read_num, like_num, content_html, author, url_source
                    FROM articles WHERE book_id=? AND (url='' OR url IS NULL)
                    ORDER BY publish_at DESC LIMIT ?""",
                 (book_id, max(1, min(int(limit), 20))),
             ).fetchall()
-        return [Article(*tuple(r)[:10], content_html=tuple(r)[10], author=tuple(r)[11]) for r in rows]
+        return [Article(*tuple(r)[:10], content_html=tuple(r)[10], author=tuple(r)[11], url_source=tuple(r)[12]) for r in rows]
     def sources_with_missing_urls(self) -> list[Source]:
         with self.connect() as conn:
             rows = conn.execute(
@@ -623,15 +631,15 @@ class AppDB:
         with self.connect() as conn:
             if book_id:
                 rows = conn.execute(
-                    "SELECT * FROM articles WHERE (title LIKE ? OR summary LIKE ?) AND book_id=? ORDER BY publish_at DESC LIMIT ?",
+                    "SELECT review_id, book_id, title, summary, cover_url, url, publish_at, original_id, read_num, like_num, content_html, author, url_source FROM articles WHERE (title LIKE ? OR summary LIKE ?) AND book_id=? ORDER BY publish_at DESC LIMIT ?",
                     (like, like, book_id, limit),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM articles WHERE title LIKE ? OR summary LIKE ? ORDER BY publish_at DESC LIMIT ?",
+                    "SELECT review_id, book_id, title, summary, cover_url, url, publish_at, original_id, read_num, like_num, content_html, author, url_source FROM articles WHERE title LIKE ? OR summary LIKE ? ORDER BY publish_at DESC LIMIT ?",
                     (like, like, limit),
                 ).fetchall()
-        return [Article(*tuple(r)[:10], content_html=tuple(r)[10], author=tuple(r)[11]) for r in rows]
+        return [Article(*tuple(r)[:10], content_html=tuple(r)[10], author=tuple(r)[11], url_source=tuple(r)[12]) for r in rows]
 
     def get_filter_rules(self, source_id: int, *, conn: sqlite3.Connection | None = None) -> list[dict]:
         key = f"filter_rules_{source_id}"
@@ -955,7 +963,7 @@ class SyncService:
         article = self.db.article_by_review(review_id)
         if not article:
             raise FetcherError("文章不存在")
-        if article.url:
+        if not article.needs_url_repair:
             return article.url
         with self._lock:
             self.guard.ensure_allowed()

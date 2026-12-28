@@ -40,12 +40,13 @@
       {% endif %}
       <div class="article-body">
         <h3 class="article-title">
-          {% if article.url %}
-          <a href="{{ article.url }}" target="_blank" rel="noreferrer">{{ article.title or '无标题' }}</a>
+          {% if article.effective_url %}
+          <a href="{{ article.effective_url }}" target="_blank" rel="noreferrer">{{ article.title or '无标题' }}</a>{% if not article.confirmed_url %}（链接未确认）{% endif %}
           {% else %}
           {{ article.title or '无标题' }}
           {% endif %}
         </h3>
+        {% if article.needs_url_repair %}<a href="/articles/{{ article.review_id }}">查看文章并补全原文链接</a>{% endif %}
         <p class="article-summary">{{ article.summary or '暂无摘要' }}</p>
         <div class="article-meta">
           <span class="article-date">{{ fmt_ts(article.publish_at) if article.publish_at else '未知时间' }}</span>
