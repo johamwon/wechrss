@@ -12,24 +12,24 @@
   </div>
   <form method="post" action="/sources/{{ source.id }}/sync" data-loading-form data-loading-label="正在排队…">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <button class="button primary" type="submit" {% if health.busy or not experience.configured %}disabled{% endif %}>
+    <button class="button primary" type="submit" data-live="sync-button" {% if health.busy or not experience.configured or experience.risk_until %}disabled{% endif %}>
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 7A6 6 0 1 0 16 12M15.5 3v4h-4"/></svg>
-      {{ '同步进行中' if health.busy else '重新检查一次' if experience.account_issue else '立即同步' }}
+      {{ '同步进行中' if health.busy else '风控冷却中' if experience.risk_until else '重新检查一次' if experience.account_issue else '立即同步' }}
     </button>
   </form>
 </section>
 
-<section class="sync-health {{ health.code }}" {% if health.busy %}data-sync-watch="{{ source.id }}"{% endif %} aria-label="订阅健康状态">
+<section class="sync-health {{ health.code }}" data-live="health" {% if health.busy %}data-sync-watch="{{ source.id }}"{% endif %} aria-label="订阅健康状态">
   <div><strong role="status" aria-live="polite">{{ health.title }}</strong><p>{{ health.message }}</p>
     <p class="field-help">上次尝试：{{ fmt_relative_ts(source.last_sync_at) }} · 上次成功：{{ fmt_relative_ts(source.last_success_at) }} · 最近收录新文章：{{ fmt_relative_ts(source.last_new_at) }}</p>
-  </div>{% if health.action %}<a class="button" href="{{ health.href }}">{{ health.action }}</a>{% endif %}
+  </div>{% if health.action and health.href != '/sources/%d' % source.id %}<a class="button" href="{{ health.href }}">{{ health.action }}</a>{% endif %}
   {% if source.last_error %}<details><summary>错误详情</summary><p>{{ source.last_error }}</p></details>{% endif %}
 </section>
 
 <section class="metric-grid compact-metrics" aria-label="同步概览">
   <article class="metric-card"><span class="metric-icon green" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M4 4.5h12v12H4zM7 7h6M7 10h6M7 13h4"/></svg></span><div><strong>{{ source.article_count }}</strong><span>文章总数</span></div></article>
   <article class="metric-card"><span class="metric-icon blue" aria-hidden="true"><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="6.5"/><path d="M10 6v4l3 2"/></svg></span><div><strong title="{{ fmt_ts(source.last_success_at) }}">{{ fmt_relative_ts(source.last_success_at) }}</strong><span>上次成功同步</span></div></article>
-  <article class="metric-card"><span class="metric-icon amber" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M4 6h12M6 3.5v4M14 3.5v4M4 6v10h12V6zM7 10h2M11 10h2M7 13h2"/></svg></span><div><strong title="{{ fmt_ts(source.next_sync_at) }}">{{ fmt_relative_ts(source.next_sync_at) if source.enabled and experience.configured and not experience.account_issue and scheduler_enabled else experience.sync_label if source.enabled else '已暂停' }}</strong><span>下次同步</span></div></article>
+  <article class="metric-card"><span class="metric-icon amber" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M4 6h12M6 3.5v4M14 3.5v4M4 6v10h12V6zM7 10h2M11 10h2M7 13h2"/></svg></span><div><strong data-live="next-sync" title="{{ fmt_ts(source.next_sync_at) }}">{{ fmt_relative_ts(source.next_sync_at) if source.enabled and experience.configured and not experience.account_issue and scheduler_enabled else experience.sync_label if source.enabled else '已暂停' }}</strong><span>下次同步</span></div></article>
   <article class="metric-card"><span class="metric-icon violet" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M4 4h12v12H4zM7 13c0-3 3-6 6-6M7 9a4 4 0 0 1 4 4M7 13h.1"/></svg></span><div><strong>{{ source.rss_limit }}</strong><span>Feed 文章上限</span></div></article>
 </section>
 

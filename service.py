@@ -16,7 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from weread_auth import WeReadAuthClient, WeReadAuthError, WeReadCredentials
+from weread_auth import WeReadAuthClient, WeReadAuthError, WeReadCredentials, WeReadRiskError
+from request_guard import FIRST_COOLDOWN_SECONDS, RISK_SETTING, RequestGuard, RiskPausedError
 from article_identity import ArticleIdentityError, resolve_article_identity
 
 from wechat_mp_fetcher import (
@@ -305,7 +306,20 @@ class AppDB:
                 latest = conn.execute("SELECT status FROM sync_runs ORDER BY started_at DESC,id DESC LIMIT 1").fetchone()
                 if latest and latest[0] in {"auth_expired", "risk_control"}:
                     conn.execute("INSERT INTO app_settings(key,value) VALUES('account_issue',?)", (latest[0],))
+            self._migrate_risk_issue(conn)
             conn.commit()
+
+    @staticmethod
+    def _migrate_risk_issue(conn: sqlite3.Connection) -> None:
+        """Move the risk pause out of account_issue, which now tracks login state only."""
+        if not conn.execute("SELECT 1 FROM app_settings WHERE key='account_issue' AND value='risk_control'").fetchone():
+            return
+        if not conn.execute("SELECT 1 FROM app_settings WHERE key=?", (RISK_SETTING,)).fetchone():
+            last = conn.execute("SELECT MAX(finished_at) FROM sync_runs WHERE status='risk_control'").fetchone()[0]
+            triggered = int(last or time.time())
+            state = {"active": True, "triggered_at": triggered, "until": triggered + FIRST_COOLDOWN_SECONDS, "level": 1}
+            conn.execute("INSERT INTO app_settings(key,value) VALUES(?,?)", (RISK_SETTING, json.dumps(state)))
+        conn.execute("UPDATE app_settings SET value='' WHERE key='account_issue'")
 
     def connect(self) -> sqlite3.Connection:
         conn = open_db(self.path)
@@ -691,10 +705,10 @@ class AppDB:
 
 class _PartialBackfillError(Exception):
     """Raised when backfill completes partially before hitting risk control."""
-    def __init__(self, resolved: int, failed: int):
+    def __init__(self, resolved: int, failed: int, reason: str = ""):
         self.resolved = resolved
         self.failed = failed
-        super().__init__(f"Backfill interrupted: {resolved} resolved, {failed} failed")
+        super().__init__(f"补全已中断：成功 {resolved}，失败 {failed}" + (f"；{reason}" if reason else ""))
 
 
 class SyncService:
@@ -712,6 +726,7 @@ class SyncService:
         self.request_interval = max(float(request_interval), 2.0)
         self.timeout = timeout
         self.auth_client = auth_client or WeReadAuthClient(timeout=timeout)
+        self.guard = RequestGuard(db, self.request_interval)
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._queue_lock = threading.Lock()
@@ -720,9 +735,13 @@ class SyncService:
         self._worker: threading.Thread | None = None
 
     def account_issue(self) -> str:
-        return self.db.get_setting("account_issue")
+        risk = self.guard.state()
+        if risk.cooling():
+            return "risk_control"
+        return self.db.get_setting("account_issue") or ("risk_control" if risk.active else "")
 
     def clear_account_issue(self) -> None:
+        """Clear login problems only; new credentials never lift a risk-control pause."""
         self.db.set_setting("account_issue", "")
 
     def save_credentials(self, record: WeReadCredentials) -> None:
@@ -742,9 +761,12 @@ class SyncService:
             raise FetcherError("请先连接微信读书账号，再开始同步")
         if not self.db.get_source(source_id):
             raise FetcherError("公众号不存在")
+        self.guard.ensure_allowed(manual=True)
         with self._queue_lock:
             if source_id in self._queued:
                 return
+            if self._queued and self.guard.state().active:
+                raise RiskPausedError("恢复检查正在进行，请等待结果")
             self._queued.add(source_id)
             self._pending.append(source_id)
             if self._worker is None:
@@ -782,7 +804,7 @@ class SyncService:
                 with self._queue_lock:
                     self._queued.discard(source_id)
 
-    def _client_for(self, record: WeReadCredentials) -> WeReadMobileClient:
+    def _client_for(self, record: WeReadCredentials, *, limiter: Any | None = None) -> WeReadMobileClient:
         headers = self.auth_client.version_headers() if record.profile.startswith("eink") else None
         return WeReadMobileClient(
             record.accessToken,
@@ -790,6 +812,7 @@ class SyncService:
             timeout=self.timeout,
             min_interval=self.request_interval,
             version_headers=headers,
+            limiter=limiter or self.guard,
         )
 
     def refresh_credentials(self) -> WeReadCredentials:
@@ -804,8 +827,12 @@ class SyncService:
                 raise FetcherError("当前账号没有可用的 refreshToken/deviceId，请重新扫码登录")
             if not record.profile.startswith("eink"):
                 raise FetcherError("当前会话不是 Web 扫码创建的可续期会话，请重新扫码登录后再使用自动续期")
+            self.guard.wait(manual=True)
             try:
                 refreshed = self.auth_client.refresh(record)
+            except WeReadRiskError as exc:
+                self.guard.trip()
+                raise RiskControlError(str(exc)) from exc
             except WeReadAuthError as exc:
                 self.db.set_setting("account_issue", "auth_expired")
                 raise AuthExpiredError(str(exc)) from exc
@@ -822,10 +849,16 @@ class SyncService:
             # for credential rotation and are never automatically retried.
             try:
                 refreshed = self.refresh_credentials()
+            except (RiskControlError, RiskPausedError):
+                raise
             except FetcherError as exc:
                 raise AuthExpiredError(str(exc)) from exc
             client = self._client_for(refreshed)
             return client.get_articles(source.book_id, count=20, synckey=0)
+
+    def _probe_articles(self, source: Source) -> list[Article]:
+        client = self._client_for(self.credentials.get_record(), limiter=self.guard.probe())
+        return client.get_articles(source.book_id, count=20, synckey=0)
 
     def sync_source(self, source_id: int, *, wait: bool = False) -> SyncResult:
         source = self.db.get_source(source_id)
@@ -834,9 +867,11 @@ class SyncService:
         if not self._lock.acquire(blocking=wait):
             raise FetcherError("已有同步任务正在运行，请稍后再试")
         try:
+            self.guard.ensure_allowed(manual=True)
+            probing = self.guard.state().active
             run_id = self.db.mark_sync_start(source.id)
             try:
-                articles = self._get_articles_with_auto_refresh(source)
+                articles = self._probe_articles(source) if probing else self._get_articles_with_auto_refresh(source)
                 new_count = 0
                 with self.db.connect() as conn:
                     for article in reversed(articles):
@@ -853,10 +888,15 @@ class SyncService:
             except Exception as exc:
                 result = SyncResult(source.id, 0, 0, 0, "error", str(exc))
             self.db.mark_sync_finish(source, run_id, result)
-            if result.status in {"auth_expired", "risk_control"}:
-                self.db.set_setting("account_issue", result.status)
+            if result.status == "risk_control":
+                self.guard.trip()
+            elif result.status == "auth_expired":
+                self.db.set_setting("account_issue", "auth_expired")
             elif result.status == "ok":
                 self.clear_account_issue()
+                # An empty or unrecognized body is not proof that access has recovered.
+                if probing and result.received:
+                    self.guard.resolve()
             if result.status == "ok" and result.new_count > 0:
                 self.notify_webhooks("new_articles", {
                     "source_id": source.id,
@@ -899,11 +939,13 @@ class SyncService:
             except AuthExpiredError:
                 try:
                     refreshed = self.refresh_credentials()
+                except (RiskControlError, RiskPausedError):
+                    raise
                 except FetcherError as exc:
                     raise AuthExpiredError(str(exc)) from exc
                 return self._client_for(refreshed).resolve_article_url(review_id)
         except RiskControlError:
-            self.db.set_setting("account_issue", "risk_control")
+            self.guard.trip()
             raise
         except AuthExpiredError:
             self.db.set_setting("account_issue", "auth_expired")
@@ -915,7 +957,9 @@ class SyncService:
             raise FetcherError("文章不存在")
         if article.url:
             return article.url
-        url = self._resolve_url_with_auto_refresh(review_id)
+        with self._lock:
+            self.guard.ensure_allowed()
+            url = self._resolve_url_with_auto_refresh(review_id)
         if not url:
             raise FetcherError("微信读书文章详情未返回 mpInfo.doc_url")
         self.db.set_article_url(review_id, url)
@@ -925,6 +969,7 @@ class SyncService:
         source = self.db.get_source(source_id)
         if not source:
             raise FetcherError("公众号不存在")
+        self.guard.ensure_allowed()
         if not self._lock.acquire(blocking=False):
             raise FetcherError("已有同步任务正在运行，请稍后再试")
         try:
@@ -942,12 +987,12 @@ class SyncService:
                             resolved += 1
                         else:
                             failed += 1
-                    except (RiskControlError, AuthExpiredError):
+                    except (RiskControlError, RiskPausedError, AuthExpiredError):
                         raise
                     except Exception:
                         failed += 1
-            except (RiskControlError, AuthExpiredError):
-                raise _PartialBackfillError(resolved, failed)
+            except (RiskControlError, RiskPausedError, AuthExpiredError) as exc:
+                raise _PartialBackfillError(resolved, failed, str(exc)) from exc
             return resolved, failed
         finally:
             self._lock.release()

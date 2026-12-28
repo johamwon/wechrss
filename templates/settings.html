@@ -10,7 +10,7 @@
 <div class="settings-layout">
   <aside class="settings-nav" aria-label="设置导航">
     <a href="#login" class="active"><span>账号连接</span><small>{{ '已登录' if credential_status.configured else '未登录' }}</small></a>
-    <a href="#scheduler"><span>自动同步</span><small>{{ experience.sync_label }}</small></a>
+    <a href="#scheduler"><span>自动同步</span><small data-sync-label>{{ experience.sync_label }}</small></a>
     <a href="#feed-address"><span>Feed 地址</span></a>
     <a href="#backfill"><span>自动补全</span><small>{{ '已开启' if backfill_enabled else '已关闭' }}</small></a>
     <a href="#webhooks"><span>Webhook 推送</span><small>{{ webhooks|length ~ ' 个' if webhooks else '未配置' }}</small></a>
@@ -29,7 +29,7 @@
       <div class="account-summary">
         <span class="account-avatar" aria-hidden="true">{{ (credential_status.name or '微')[:1] }}</span>
         <div class="account-primary"><strong>{{ credential_status.name or ('微信读书账号' if credential_status.configured else '尚未连接账号') }}</strong><span>{{ ('VID ' ~ credential_status.vid) if credential_status.vid else '扫码登录后即可开始同步' }}</span></div>
-        <div class="account-state {{ 'ready' if credential_status.configured and not experience.account_issue else 'pending' }}"><span class="status-dot"></span>{{ '需要处理连接' if experience.account_issue else '已保存会话，待同步确认' if credential_status.configured else '等待连接' }}</div>
+        <div data-live="account-state" class="account-state {{ 'ready' if credential_status.configured and not experience.account_issue else 'pending' }}"><span class="status-dot"></span>{{ experience.sync_label if experience.account_issue else '已保存会话，待同步确认' if credential_status.configured else '等待连接' }}</div>
       </div>
 
       <div class="login-state" id="login-state">
@@ -57,7 +57,7 @@
         <form method="post" action="/settings/login/cancel"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button" id="login-cancel" type="submit">取消扫码</button></form>
         {% endif %}
         {% if credential_status.refreshable %}
-        <form method="post" action="/settings/session/refresh" data-loading-form data-loading-label="续期中…"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button" type="submit">立即续期</button></form>
+        <form method="post" action="/settings/session/refresh" data-loading-form data-loading-label="续期中…"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="button" type="submit" data-live="refresh-button" {% if experience.risk_until %}disabled title="风控冷却期间不能续期"{% endif %}>立即续期</button></form>
         {% endif %}
       </div>
 
@@ -87,7 +87,7 @@
     </section>
 
     <section class="card settings-section" id="scheduler">
-      <div class="card-header"><div><h2>自动同步</h2><p>按每个订阅设置的频率在后台获取新文章</p></div><span class="badge {{ 'ok' if scheduler_enabled and experience.configured and not experience.account_issue else 'paused' }}">{{ experience.sync_label }}</span></div>
+      <div class="card-header"><div><h2>自动同步</h2><p>按每个订阅设置的频率在后台获取新文章</p></div><span data-live="scheduler" class="badge {{ 'ok' if scheduler_enabled and experience.configured and not experience.account_issue else 'paused' }}">{{ experience.sync_label }}</span></div>
       <div class="setting-row">
         <div><strong>后台调度器</strong><p>暂停后仍可在公众号详情页手动同步。最短间隔为 1 小时。</p></div>
         <form method="post" action="/settings/scheduler"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="enabled" value="{{ '0' if scheduler_enabled else '1' }}"><button class="button {{ 'danger' if scheduler_enabled else 'primary' }}" type="submit">{{ '暂停自动同步' if scheduler_enabled else '恢复自动同步' }}</button></form>

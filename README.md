@@ -189,7 +189,7 @@ ADMIN_PASSWORD=换成足够强的密码
 | `BIND_ADDRESS` | `127.0.0.1` | Compose 暴露地址 |
 | `PORT` | `8080` | 服务端口 |
 | `PUBLIC_BASE_URL` | 空 | 阅读器可访问的服务根地址；Web 设置保存值优先 |
-| `WEREAD_MIN_INTERVAL` | `2` | 微信读书请求最小间隔（秒） |
+| `WEREAD_MIN_INTERVAL` | `2` | 微信读书请求最小间隔（秒，最低 2）；同步、补全链接和续期共用 |
 | `HTTP_TIMEOUT` | `20` | HTTP 请求超时（秒） |
 | `WEREAD_QR_DEADLINE_SECONDS` | `300` | 扫码登录有效时间（秒） |
 | `SCHEDULER_POLL_SECONDS` | `30` | 调度器检查周期（秒） |
@@ -222,7 +222,11 @@ docker compose start
 <details>
 <summary><strong>出现 -2041、HTTP 429 或要求验证怎么办？</strong></summary>
 
-停止重复请求，打开官方微信读书或微信完成人工操作，等待一段时间后再手动尝试一次。WechRss 不会自动重试这些状态。
+WechRss 会立即停止同步、补全链接和续期，并进入冷却：首次 24 小时，恢复后 7 天内再次触发为 72 小时。重启、续期或重新扫码都不会缩短冷却。原因不明的 HTTP 403 也按此处理。
+
+1. 打开官方微信读书或微信，确认账号正常，并完成它要求的验证；
+2. 冷却结束后，选择一个订阅点击「重新检查一次」，此时只会发送一次请求；
+3. 读取到文章后自动同步才会恢复。若提示登录过期，请先续期或重新扫码，再检查一次。
 
 </details>
 

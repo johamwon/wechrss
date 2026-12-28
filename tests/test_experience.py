@@ -176,7 +176,7 @@ def test_manual_first_sync_works_with_scheduler_paused(app, monkeypatch):
 @pytest.mark.parametrize("exception, expected", [
     (AuthExpiredError("expired"), "auth_expired"), (RiskControlError("-2041"), "risk_control"),
 ])
-def test_account_failure_persists_and_new_login_clears_it(app, monkeypatch, exception, expected):
+def test_account_failure_persists_and_new_login_clears_only_auth(app, monkeypatch, exception, expected):
     connect(app)
     source = app.db.add_source(source_value="MP_WXS_17")
     save_article_and_success(app, source)
@@ -192,13 +192,13 @@ def test_account_failure_persists_and_new_login_clears_it(app, monkeypatch, exce
     _, data = call_wsgi(app, "/api/experience")
     assert json.loads(data)["alerts"][0]["key"] == expected
     app.service.save_credentials(WeReadCredentials(vid="123", accessToken="new-session"))
-    assert app.service.account_issue() == ""
+    assert app.service.account_issue() == ("" if expected == "auth_expired" else "risk_control")
 
 
 def test_scheduler_does_not_enqueue_when_account_is_blocked(app, monkeypatch):
     connect(app)
     app.db.add_source(source_value="MP_WXS_18")
-    app.db.set_setting("account_issue", "risk_control")
+    app.service.guard.trip()
     calls = []
     monkeypatch.setattr(app.service, "queue_sync", calls.append)
     monkeypatch.setattr(app.scheduler._stop, "wait", lambda _: app.scheduler._stop.set())
@@ -445,6 +445,6 @@ def test_container_probe_uses_custom_port_and_liveness_without_connected_account
 
 def test_automatic_backfill_honors_account_failure_pause(app):
     app.scheduler.set_backfill_enabled(True)
-    app.db.set_setting("account_issue", "risk_control")
+    app.service.guard.trip()
     assert app.scheduler.maybe_backfill() is None
     assert not app.db.get_setting("backfill_last_run_at")

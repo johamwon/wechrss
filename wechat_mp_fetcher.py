@@ -150,13 +150,17 @@ def _extract_err(payload: dict[str, Any]) -> tuple[int, str]:
     return code, msg
 
 
+AUTH_CODES = frozenset({-2012})
+RISK_CODES = frozenset({-2041, -2010})
+
+
 def check_weread_error(payload: dict[str, Any]) -> None:
     code, msg = _extract_err(payload)
     if not code:
         return
-    if code == -2012:
+    if code in AUTH_CODES:
         raise AuthExpiredError(f"微信读书登录状态失效: {msg or code}")
-    if code in {-2041, -2010}:
+    if code in RISK_CODES:
         raise RiskControlError(f"微信读书返回风控/限频错误 {code}: {msg or code}")
     raise FetcherError(f"微信读书接口错误 {code}: {msg or code}")
 
@@ -249,6 +253,7 @@ class WeReadMobileClient:
         timeout: float = 20.0,
         min_interval: float = 2.0,
         version_headers: dict[str, str] | None = None,
+        limiter: Any | None = None,
     ) -> None:
         if not access_token:
             raise FetcherError("缺少 accessToken")
@@ -256,7 +261,7 @@ class WeReadMobileClient:
             raise FetcherError("VID 必须是数字")
         self.session = requests.Session()
         self.timeout = timeout
-        self.limiter = RateLimiter(min_interval)
+        self.limiter = limiter or RateLimiter(min_interval)
         headers = {
             "accessToken": access_token,
             "vid": str(vid),
@@ -274,8 +279,6 @@ class WeReadMobileClient:
     def _get_json(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
         self.limiter.wait()
         response = self.session.get(MOBILE_BASE + path, params=params, timeout=self.timeout)
-        if response.status_code in {401, 403}:
-            raise AuthExpiredError(f"HTTP {response.status_code}: 登录状态可能已失效")
         if response.status_code == 429:
             raise RiskControlError("HTTP 429: 请求过于频繁")
 
@@ -286,6 +289,14 @@ class WeReadMobileClient:
                 payload = candidate
         except ValueError:
             payload = None
+
+        if response.status_code in {401, 403}:
+            code, _ = _extract_err(payload or {})
+            if code in RISK_CODES:
+                check_weread_error(payload or {})
+            if response.status_code == 401 or code in AUTH_CODES:
+                raise AuthExpiredError(f"HTTP {response.status_code}: 登录状态可能已失效")
+            raise RiskControlError("HTTP 403: 访问被拒绝且原因不明，已按平台限制处理")
 
         # WeRead also reports business failures in JSON bodies, sometimes with HTTP 200.
         if payload is not None:
